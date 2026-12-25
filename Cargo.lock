@@ -425,6 +425,7 @@ dependencies = [
  "anyhow",
  "clap",
  "client-core",
+ "ed25519-dalek",
  "embed-resource",
  "protocol",
  "sha2",

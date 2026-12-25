@@ -73,6 +73,7 @@ pub(crate) struct Shared {
     /// Connections that have not logged in yet.
     pub(crate) pending: Arc<Slots>,
     pub(crate) updates: Arc<crate::updates::Host>,
+    pub(crate) publish: Arc<crate::publish::Inbox>,
 }
 
 /// Simple token bucket limiting audio datagrams per connection.
@@ -127,8 +128,9 @@ pub(crate) async fn handle(incoming: quinn::Incoming, shared: Arc<Shared>) {
     drop(pending);
     match entered {
         Ok(Ok(Some(Entered::Member(session)))) => serve(*session, shared).await,
-        // Update connections have their own limit and deadlines.
+        // Update and publish connections have their own limits and deadlines.
         Ok(Ok(Some(Entered::Updates(conn)))) => crate::updates::serve(conn, shared.updates.clone()).await,
+        Ok(Ok(Some(Entered::Publish(conn)))) => crate::publish::serve(conn, shared.publish.clone()).await,
         Ok(Ok(None)) => {}
         Ok(Err(e)) => tracing::debug!("connection ended: {e:#}"),
         Err(_) => tracing::debug!(%ip, "connection dropped: no login in time"),
@@ -138,6 +140,7 @@ pub(crate) async fn handle(incoming: quinn::Incoming, shared: Arc<Shared>) {
 enum Entered {
     Member(Box<Session>),
     Updates(Connection),
+    Publish(Connection),
 }
 
 /// A logged-in connection.
@@ -159,8 +162,10 @@ fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
 /// any await: `log_in`, which makes the member visible, is the last step.
 async fn enter(incoming: quinn::Incoming, shared: &Arc<Shared>) -> anyhow::Result<Option<Entered>> {
     let conn = incoming.await?;
-    if negotiated_alpn(&conn).as_deref() == Some(protocol::update::UPDATE_ALPN) {
-        return Ok(Some(Entered::Updates(conn)));
+    match negotiated_alpn(&conn).as_deref() {
+        Some(protocol::update::UPDATE_ALPN) => return Ok(Some(Entered::Updates(conn))),
+        Some(protocol::update::PUBLISH_ALPN) => return Ok(Some(Entered::Publish(conn))),
+        _ => {}
     }
     let (send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
     let mut dec = FrameDecoder::new();

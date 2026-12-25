@@ -1,6 +1,6 @@
 //! The update channel (`komunikator-update/1`, frozen; see docs/updates.md): hands out the signed
-//! manifest and the one file it names. No login, and nothing is verified here: the server has no
-//! release key, so clients trust only what checks out against theirs.
+//! manifest and the one file it names. No login, and nothing is verified here: clients trust
+//! only what checks out against their own copy of the release key.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,14 +20,14 @@ const REQ_FILE: u8 = 2;
 const MAX_REQUEST: usize = 2 + u8::MAX as usize;
 const PER_IP: usize = 4;
 const TOTAL: usize = 20;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 64 MB at about 110 kB/s; a slower client keeps a slot no longer than this.
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long to wait for the peer to acknowledge the end of the response before closing.
-const LINGER: Duration = Duration::from_secs(10);
+pub(crate) const LINGER: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 * 1024;
 /// Application close code: too many update connections.
-const CLOSE_BUSY: u32 = 3;
+pub(crate) const CLOSE_BUSY: u32 = 3;
 
 /// Where releases live (`data_dir/updates`) and who is downloading them.
 pub(crate) struct Host {
@@ -41,11 +41,16 @@ impl Host {
     }
 
     async fn manifest(&self) -> Option<Vec<u8>> {
-        let (file, len) = open_regular(&self.dir.join("manifest.bin"), MAX_MANIFEST as u64).await?;
-        let mut bytes = Vec::with_capacity(len as usize);
-        file.take(MAX_MANIFEST as u64 + 1).read_to_end(&mut bytes).await.ok()?;
-        (bytes.len() <= MAX_MANIFEST).then_some(bytes)
+        read_manifest(&self.dir).await
     }
+}
+
+/// The current release's manifest in `dir`, unverified.
+pub(crate) async fn read_manifest(dir: &Path) -> Option<Vec<u8>> {
+    let (file, len) = open_regular(&dir.join("manifest.bin"), MAX_MANIFEST as u64).await?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_MANIFEST as u64 + 1).read_to_end(&mut bytes).await.ok()?;
+    (bytes.len() <= MAX_MANIFEST).then_some(bytes)
 }
 
 /// Opens a regular file of at most `max` bytes; a symlink is never followed.

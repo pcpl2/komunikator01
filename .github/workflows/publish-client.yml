@@ -1,0 +1,44 @@
+# Wysłanie wydanego już klienta na serwer, skąd pobiorą go programy znajomych. Uruchamia je
+# „Wydanie klienta” (pole „Wyślij znajomym”) albo ręcznie: Actions → Wysłanie klienta znajomym.
+# Pliki przekazuje komunikator-cli.exe z tego samego wydania, bo ma wbudowany adres i odcisk
+# serwera. Serwer przyjmuje tylko nowszą wersję z podpisem klucza wydań, więc nie ma tu
+# żadnych sekretów, a ponowne uruchomienie niczego nie psuje.
+name: Wysłanie klienta znajomym
+run-name: Wysłanie klienta ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Wydana wersja klienta (X.Y.Z, od 0.1.4); nie da się jej potem cofnąć
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-client
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Wysłanie na serwer
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Wysłanie na serwer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release download "client-v$VERSION" --dir release \
+            --pattern manifest.bin --pattern "komunikator-$VERSION.exe" --pattern komunikator-cli.exe
+          release/komunikator-cli.exe --publish release

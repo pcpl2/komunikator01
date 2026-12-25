@@ -56,5 +56,6 @@ windows = { version = "0.101", features = [
 embed-resource = "3"
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 tempfile.workspace = true
 sha2.workspace = true

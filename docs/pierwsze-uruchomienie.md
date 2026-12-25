@@ -55,7 +55,7 @@ Docker i dostęp do prywatnego ghcr.io (logowanie, `docker pull` obrazu `ghcr.io
    ```
    cd /opt/komunikator
    mkdir -p data updates
-   sudo chown 65532:65532 data
+   sudo chown 65532:65532 data updates
    docker compose up -d
    docker compose logs komunikator
    ```
@@ -111,14 +111,9 @@ Później przydadzą się polecenia (każde z `docker exec komunikator komunikat
 
 **Klient:**
 1. `Actions → Wydanie klienta → Run workflow` z wyższą wersją.
-2. Z release pobierz `komunikator-X.Y.Z.exe` i `manifest.bin`.
-3. Wgraj je do `/opt/komunikator/updates`. Najpierw plik wydania, a manifest na końcu pod tymczasową nazwą, zamienianą jednym `mv`:
-   ```
-   scp komunikator-0.2.0.exe serwer:/opt/komunikator/updates/
-   scp manifest.bin serwer:/opt/komunikator/updates/manifest.bin.tmp
-   ssh serwer 'mv /opt/komunikator/updates/manifest.bin.tmp /opt/komunikator/updates/manifest.bin'
-   ```
-   Restart nie jest potrzebny. Programy graczy pobiorą aktualizację same, gdy nie będą w rozmowie.
+2. To wszystko: z zaznaczonym polem **Wyślij znajomym** gotowa wersja sama trafia na serwer, a programy graczy pobiorą ją, gdy nie będą w rozmowie.
+
+Wysłanej wersji nie da się cofnąć. Kto chce ją najpierw wypróbować, odznacza to pole i wysyła ją później przez `Actions → Wysłanie klienta znajomym` ([docs/wydanie.md](wydanie.md)).
 
 ## B. Gracz
 

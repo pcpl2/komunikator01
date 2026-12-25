@@ -4,7 +4,9 @@ Klient pobiera nowe wydania z tego samego serwera i portu UDP co rozmowy, ale os
 
 ## Model zaufania
 
-Klucz podpisujący wydania (Ed25519) jest przechowywany offline i nigdy nie trafia na serwer. Serwer tylko udostępnia pliki: niczego nie weryfikuje i nie ma czym. Klient ufa wyłącznie manifestowi z poprawnym podpisem klucza wbudowanego w program, plikowi o zgodnym rozmiarze i skrócie SHA-256 oraz wersji ściśle nowszej od własnej (brak cofania wersji). Wrogi serwer może najwyżej nie podać aktualizacji.
+Tajny klucz podpisujący wydania (Ed25519) nigdy nie trafia na serwer: leży w sekretach repozytorium albo offline (docs/wydanie.md). Klient ufa wyłącznie manifestowi z poprawnym podpisem klucza wbudowanego w program, plikowi o zgodnym rozmiarze i skrócie SHA-256 oraz wersji ściśle nowszej od własnej (brak cofania wersji). Wrogi serwer może najwyżej nie podać aktualizacji.
+
+Serwer ma wbudowany tylko klucz publiczny i sprawdza nim wydania przysyłane przez sieć (niżej). Przy wydawaniu plików klientom niczego nie weryfikuje: robi to klient.
 
 ## Połączenie
 
@@ -46,7 +48,32 @@ SignedManifest { body: Vec<u8>, signature: ([u8; 32], [u8; 32]) }
 ## Publikowanie wydania
 
 1. Na komputerze z kluczem offline: `komunikator-release sign --key <klucz> --exe komunikator.exe --out <katalog>` zapisuje do katalogu wyjściowego exe pod nazwą wydania oraz `manifest.bin`. Program okienkowy ma wbudowany znacznik `KOMUNIKATOR-RELEASE:<x.y.z>:KEY:<klucz publiczny hex>\0`; narzędzie podpisuje tylko exe z takim znacznikiem, bierze z niego wersję (opcjonalne `--version` musi się zgadzać) i wymaga, by wbudowany klucz był kluczem podpisującym. Dzięki temu nie da się podpisać innego programu, exe pod innym numerem wersji niż jego własny (zapomniane podbicie wersji kończy się wydaniem, które klienci po prostu pomijają, a nie pętlą instalacji) ani kompilacji z kluczem z samych zer.
-2. Wgraj oba pliki do `data_dir/updates/` na serwerze. Najpierw plik wydania, potem `manifest.bin` jako `manifest.bin.tmp`, który na końcu przenosisz (`mv`) na `manifest.bin`: klient nigdy nie dostanie manifestu wskazującego na brakujący plik ani niepełnego manifestu. Przykład: [docs/wydanie.md](wydanie.md).
+2. `komunikator-cli --publish <katalog>` przekazuje oba pliki serwerowi. Robi to workflow „Wysłanie klienta znajomym”: [docs/wydanie.md](wydanie.md).
+
+Pliki można też wgrać ręcznie do `data_dir/updates/`: najpierw plik wydania, potem `manifest.bin` jako `manifest.bin.tmp`, który na końcu przenosisz (`mv`) na `manifest.bin`. Klient nigdy nie dostanie wtedy manifestu wskazującego na brakujący plik ani niepełnego manifestu.
+
+### Protokół wysyłania (`komunikator-publish/1`)
+
+Ten sam port i przypięty odcisk, osobny ALPN. Nie ma logowania: uprawnieniem jest podpis klucza wydań. Jedno wydanie na połączenie, na jednym dwukierunkowym strumieniu:
+
+1. Wysyłający: długość manifestu (u32) i manifest, w ciągu 10 s.
+2. Serwer: jeden bajt odpowiedzi. `0` znaczy „przyślij plik”, każda inna wartość kończy rozmowę.
+3. Wysyłający: dokładnie `size` bajtów pliku i koniec strumienia, w ciągu 10 minut.
+4. Serwer: jeden bajt z wynikiem.
+
+| Bajt | Znaczenie |
+|---|---|
+| 0 | przyślij plik |
+| 1 | wydanie opublikowane |
+| 2 | serwer ma już dokładnie to wydanie |
+| 3 | serwer zbudowano bez klucza wydań |
+| 4 | zły podpis albo manifest; plik musi się nazywać `komunikator-X.Y.Z.exe` i mieć od 1 bajta do 64 MiB |
+| 5 | wersja nie jest nowsza od opublikowanej |
+| 6 | trwa odbieranie innego wydania |
+| 7 | plik nie zgadza się z manifestem |
+| 8 | serwer nie może zapisać pliku |
+
+Podpis i wersja są sprawdzane, zanim serwer przyjmie choć bajt pliku. Plik trafia pod nazwę tymczasową, a na właściwą dopiero po sprawdzeniu rozmiaru i skrótu; manifest jest podmieniany na końcu. Przerwane albo złe wysłanie niczego nie zmienia. Limity połączeń są takie jak w kanale aktualizacji.
 
 Serwer czyta pliki przy każdym żądaniu, więc restart nie jest potrzebny. Numer wersji ma zawsze postać `x.y.z` (same cyfry); kompilacja z inną wersją w `Cargo.toml` się nie powiedzie.
 

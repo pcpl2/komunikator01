@@ -5,18 +5,18 @@ Szczegóły administrowania kontami i pokojami są w [README, sekcje „Serwer�
 Serwer działa jako kontener Dockera. Obraz `ghcr.io/pcpl2/komunikator-server` jest prywatny i powstaje w GitHub Actions (sekcja „Wydania przez GitHub Actions”). Obraz waży kilka MB: statyczny plik na distroless, bez powłoki, uruchamiany jako użytkownik bez uprawnień (uid 65532). Wszystkie dane trzyma katalog `/opt/komunikator/data` na hoście, zamontowany w kontenerze jako `/data`. To zwykły katalog, nie wolumen Dockera, więc nie zniknie przy `docker compose down -v` ani `docker volume prune`. Są w nim:
 - certyfikat i klucz serwera (`cert.der`, `key.der`);
 - bazę kont i pokoi (`komunikator.db`);
-- aktualizacje klienta (`updates/`). Ten katalog jest zamontowany z hosta (`./updates` obok `docker-compose.yml`) tylko do odczytu.
+- aktualizacje klienta (`updates/`). Ten katalog jest zamontowany z hosta (`./updates` obok `docker-compose.yml`); zapisuje w nim serwer, gdy dostanie nowe wydanie.
 
 ## Pierwsze uruchomienie serwera
 
 Docker z pluginem compose i dostęp do prywatnego ghcr.io (logowanie, pobranie obrazu) zapewnia administrator serwera.
 
-Skopiuj z repozytorium `deploy/docker-compose.yml` i `deploy/komunikator.toml` do jednego katalogu, np. `/opt/komunikator`. Utwórz w nim podkatalogi `data` (dane serwera; właścicielem musi być uid 65532, z którym działa serwer) i `updates`. W `komunikator.toml` ustaw `public_address` na prawdziwy adres serwera (domena albo IP i port 7700). Ten adres trafia do zaproszeń. Potem uruchom:
+Skopiuj z repozytorium `deploy/docker-compose.yml` i `deploy/komunikator.toml` do jednego katalogu, np. `/opt/komunikator`. Utwórz w nim podkatalogi `data` (dane serwera) i `updates` (aktualizacje klienta); właścicielem obu musi być uid 65532, z którym działa serwer. W `komunikator.toml` ustaw `public_address` na prawdziwy adres serwera (domena albo IP i port 7700). Ten adres trafia do zaproszeń. Potem uruchom:
 
 ```
 cd /opt/komunikator
 mkdir -p data updates
-sudo chown 65532:65532 data
+sudo chown 65532:65532 data updates
 docker compose up -d
 docker compose logs komunikator
 ```
@@ -88,7 +88,7 @@ Porównaj średnią i największy czas oraz utratę pakietów. Wybierz lokalizac
 
 ## Wydania przez GitHub Actions
 
-Oba workflow uruchamia się tylko ręcznie: `Actions → Wydanie serwera / Wydanie klienta → Run workflow`, z wersją wpisaną w polu `version` (np. `0.2.0`). Push niczego nie buduje. Każde uruchomienie:
+Wydania uruchamia się tylko ręcznie: `Actions → Wydanie serwera / Wydanie klienta → Run workflow`, z wersją wpisaną w polu `version` (np. `0.2.0`). Push niczego nie buduje. Każde uruchomienie:
 1. sprawdza, czy wersja ma postać `X.Y.Z` i jest wyższa od ostatniego wydania tej części; tytuł uruchomienia to np. „Wydanie serwera 0.2.0”;
 2. wpisuje ją do `Cargo.toml` (i `Cargo.lock`) tylko w kopii roboczej na czas budowania, bez commita;
 3. uruchamia testy i buduje;
@@ -148,20 +148,26 @@ Oba sekrety są wymagane: bez nich albo przy złej postaci workflow się zatrzym
 
 Odcisk zmienia się wyłącznie po utracie katalogu `data` (bez kopii zapasowej). Wtedy trzeba zaktualizować sekret i wydać nowego klienta.
 
-### Publikowanie aktualizacji klienta
+### Wysyłanie aktualizacji klienta znajomym
 
-Skopiuj oba pliki do katalogu `updates` obok `docker-compose.yml` na serwerze. Restart nie jest potrzebny.
+Przy „Wydaniu klienta” pole **Wyślij znajomym** jest zaznaczone: gdy wszystko się zbuduje, workflow sam przekazuje nową wersję serwerowi. Nie trzeba niczego kopiować ani logować się na serwer.
+
+Żeby najpierw wypróbować wersję u siebie, odznacz to pole, pobierz `komunikator.exe` z release, a potem uruchom `Actions → Wysłanie klienta znajomym` z tym samym numerem. **Wysłanej wersji nie da się cofnąć**: programy przyjmują tylko nowszą, więc błąd naprawia kolejne wydanie.
+
+Serwer przyjmuje wydanie tylko z podpisem klucza wydań i tylko nowsze od obecnego, dlatego nie potrzebuje hasła ani tokenu. Klucz publiczny wbudowuje w niego workflow „Wydanie serwera” (od wersji 0.1.2). Katalog `updates` musi być zapisywalny dla uid 65532:
 
 ```
-scp komunikator-0.2.0.exe serwer:/opt/komunikator/updates/
-scp manifest.bin serwer:/opt/komunikator/updates/manifest.bin.tmp
-ssh serwer 'mv /opt/komunikator/updates/manifest.bin.tmp /opt/komunikator/updates/manifest.bin'
+sudo chown -R 65532 updates
 ```
 
-Kolejność ma znaczenie: najpierw plik wydania, a manifest na końcu, pod tymczasową nazwą zamienianą jednym `mv`. Dzięki temu klient nigdy nie zobaczy manifestu wskazującego na brakujący albo niepełny plik.
+a w `docker-compose.yml` wpis `./updates:/data/updates` nie może mieć na końcu `:ro`. Gdy coś jest nie tak, krok „Wysłanie na serwer” kończy się błędem z wyjaśnieniem; po poprawce wystarczy uruchomić ponownie samo wysłanie.
 
-Wymagania dla plików:
-- muszą być zwykłymi plikami, nie dowiązaniami, bo serwer pomija dowiązania;
-- muszą być czytelne dla wszystkich (tryb 644, domyślny), bo kontener działa jako uid 65532.
+Kto przejmie konto GitHub z sekretem `RELEASE_SIGNING_KEY`, może wysłać znajomym własny program. Włącz na GitHubie weryfikację dwuetapową.
+
+Z kluczem offline podpisz wydanie u siebie i wyślij je tym samym poleceniem, którego używa workflow (`komunikator-cli.exe` z release ma wbudowany adres serwera):
+
+```
+komunikator-cli --publish wydanie
+```
 
 Klienci znajdą wydanie przy następnym sprawdzeniu (przy starcie i co 6 godzin), a pobiorą je i zainstalują, gdy nie będą w rozmowie. Dokładną nazwę pliku wydania podaje `komunikator-release sign` i pole `file` manifestu. Stare pliki `komunikator-*.exe` z `updates` można po prostu usunąć.

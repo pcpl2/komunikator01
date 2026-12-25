@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use client_core::app::Resume;
-use protocol::update::{Manifest, Version, RELEASE_MARKER_PREFIX};
+use protocol::update::{parse_release_key, Manifest, Version, RELEASE_MARKER_PREFIX};
 use protocol::RoomChoice;
 
 /// The release public key: 64 hex chars on the first line that is not a comment. All zeros
@@ -84,11 +84,6 @@ const fn key_line(text: &[u8]) -> [u8; 64] {
 /// The built-in key, or `None` when updates are disabled.
 pub fn release_key() -> Option<[u8; 32]> {
     parse_release_key(RELEASE_KEY)
-}
-
-fn parse_release_key(text: &str) -> Option<[u8; 32]> {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
-    protocol::parse_fingerprint(line).filter(|k| *k != [0; 32])
 }
 
 /// The exe's real name for the running file: a copy started as `komunikator.exe.old` (after

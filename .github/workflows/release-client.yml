@@ -3,7 +3,8 @@
 # a tag stawiany jest na commicie, z którego uruchomiono workflow.
 # Tworzy release z tagiem client-vX.Y.Z: instalator komunikator-setup-X.Y.Z.exe i komunikator.exe
 # (wersja przenośna) dla graczy oraz, gdy jest klucz, podpisaną aktualizację (manifest.bin +
-# komunikator-X.Y.Z.exe) do wgrania na serwer.
+# komunikator-X.Y.Z.exe). Z zaznaczonym „Wyślij znajomym” przekazuje ją od razu na serwer
+# (publish-client.yml).
 name: Wydanie klienta
 run-name: Wydanie klienta ${{ inputs.version }}
 
@@ -14,6 +15,11 @@ on:
         description: Wersja klienta (X.Y.Z, wyższa od ostatniego client-v…)
         required: true
         type: string
+      send:
+        description: Wyślij znajomym (bez tego tylko budowanie; wysłanej wersji nie da się cofnąć)
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -43,40 +49,13 @@ jobs:
         run: |
           bash .github/scripts/set-version.sh client "$VERSION"
 
-      # Klucz publiczny wbudowywany w program (include_str! z release-key.pub), w kolejności:
-      # wyliczony z sekretu RELEASE_SIGNING_KEY, ze zmiennej repozytorium RELEASE_PUBLIC_KEY
-      # (klucz tajny offline), albo plik z repozytorium. Same zera wyłączają aktualizacje: stop.
+      # Klucz publiczny wbudowywany w program; skąd się bierze, opisuje skrypt.
       - name: Klucz wydań
         shell: bash
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
-        run: |
-          pub=crates/client-win/release-key.pub
-          if [ -n "$RELEASE_SIGNING_KEY" ]; then
-            cargo build --locked --release -p release
-            key="$RUNNER_TEMP/release.key"
-            trap 'rm -f "$key"' EXIT
-            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
-            public=$(target/release/komunikator-release.exe public --key "$key")
-            source="sekret RELEASE_SIGNING_KEY"
-          elif [ -n "$RELEASE_PUBLIC_KEY" ]; then
-            public=$(printf '%s' "$RELEASE_PUBLIC_KEY" | tr -d '[:space:]' | tr 'A-F' 'a-f')
-            source="zmienna RELEASE_PUBLIC_KEY"
-          else
-            public=$(tr -d '\r' < "$pub" | grep -v '^#' | grep -m1 -E '^[0-9a-fA-F]{64}$' || true)
-            source="plik $pub"
-          fi
-          if ! printf '%s' "$public" | grep -qE '^[0-9a-f]{64}$'; then
-            echo "::error::Klucz publiczny z: $source nie ma postaci 64 znaków szesnastkowych."
-            exit 1
-          fi
-          if [ "$public" = "$(printf '0%.0s' {1..64})" ]; then
-            echo "::error::Brak klucza wydań: dodaj sekret RELEASE_SIGNING_KEY (albo zmienną RELEASE_PUBLIC_KEY). Klucz z samych zer wyłącza aktualizacje."
-            exit 1
-          fi
-          printf '# Klucz publiczny wydań, wpisany przez workflow (%s).\n%s\n' "$source" "$public" > "$pub"
-          echo "Klucz publiczny wydań: $public ($source)"
+        run: bash .github/scripts/release-key.sh
 
       - uses: Swatinem/rust-cache@v2
 
@@ -151,4 +130,11 @@ jobs:
           gh release create "${{ steps.version.outputs.tag }}" dist/* \
             --target "$GITHUB_SHA" \
             --title "Komunikator ${{ steps.version.outputs.version }}" \
-            --notes "Dla graczy: komunikator-setup-${{ steps.version.outputs.version }}.exe (instalator) albo komunikator.exe (wersja przenośna); pierwsze uruchomienie: docs/pierwsze-uruchomienie.md. Aktualizacja dla zainstalowanych programów: manifest.bin i komunikator-X.Y.Z.exe skopiuj do katalogu updates obok docker-compose.yml na serwerze (docs/wydanie.md)."
+            --notes "Dla graczy: komunikator-setup-${{ steps.version.outputs.version }}.exe (instalator) albo komunikator.exe (wersja przenośna); pierwsze uruchomienie: docs/pierwsze-uruchomienie.md. Zainstalowane programy aktualizują się same, gdy wersja trafi na serwer: pole „Wyślij znajomym” albo workflow „Wysłanie klienta znajomym” (docs/wydanie.md)."
+
+  publish:
+    needs: release
+    if: inputs.send
+    uses: ./.github/workflows/publish-client.yml
+    with:
+      version: ${{ inputs.version }}

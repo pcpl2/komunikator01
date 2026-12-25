@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
             let m = release::sign(&key, &exe, version.as_deref(), &out)?;
             println!("Podpisano wersję {} ({} bajtów).", m.version, m.size);
             println!(
-                "Wgraj {} i manifest.bin z katalogu {} do data_dir/updates/ na serwerze.",
+                "Wyślij {} na serwer: komunikator-cli --publish {}",
                 m.file,
                 out.display()
             );

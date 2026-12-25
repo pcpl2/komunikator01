@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use protocol::update::{
-    is_newer, verify_manifest, Manifest, UpdateError, Version, MAX_MANIFEST, MAX_RELEASE_SIZE, UPDATE_ALPN,
+    is_newer, verify_manifest, Manifest, PublishReply, UpdateError, Version, MAX_MANIFEST, MAX_RELEASE_SIZE, PUBLISH_ALPN,
+    UPDATE_ALPN,
 };
 use quinn::{Connection, Endpoint, VarInt};
 use sha2::{Digest, Sha256};
@@ -176,7 +177,7 @@ async fn request(
     limit: Duration,
 ) -> anyhow::Result<Vec<u8>> {
     let work = async {
-        let (_endpoint, conn) = connect(server, fingerprint).await?;
+        let (_endpoint, conn) = connect(server, fingerprint, UPDATE_ALPN).await?;
         let result = exchange(&conn, req, len_bytes, max).await;
         conn.close(VarInt::from_u32(0), b"");
         result
@@ -185,12 +186,50 @@ async fn request(
     timeout(limit, work).await.map_err(|_| anyhow!("serwer nie odpowiedział na czas"))?
 }
 
-async fn connect(server: &str, fingerprint: [u8; 32]) -> anyhow::Result<(Endpoint, Connection)> {
+/// Hands a signed release to the server, which checks it before anyone can download it.
+/// Returns the server's last word: `Published`, `AlreadyPublished` or why it refused.
+pub async fn publish(
+    server: &str,
+    fingerprint: [u8; 32],
+    manifest: &[u8],
+    file: &[u8],
+) -> anyhow::Result<PublishReply> {
+    let work = async {
+        let (_endpoint, conn) = connect(server, fingerprint, PUBLISH_ALPN).await?;
+        let result = hand_over(&conn, manifest, file).await;
+        conn.close(VarInt::from_u32(0), b"");
+        result
+    };
+    timeout(file_timeout(file.len() as u64), work).await.map_err(|_| anyhow!("serwer nie odpowiedział na czas"))?
+}
+
+async fn hand_over(conn: &Connection, manifest: &[u8], file: &[u8]) -> anyhow::Result<PublishReply> {
+    let broken = "przerwane połączenie z serwerem";
+    let (mut send, mut recv) = conn.open_bi().await.context(broken)?;
+    send.write_all(&(manifest.len() as u32).to_le_bytes()).await.context(broken)?;
+    send.write_all(manifest).await.context(broken)?;
+    let mut reply = async || {
+        let mut byte = [0u8];
+        recv.read_exact(&mut byte).await.context(broken)?;
+        PublishReply::from_byte(byte[0]).context("niezrozumiała odpowiedź serwera")
+    };
+    match reply().await? {
+        PublishReply::Send => {}
+        done => return Ok(done),
+    }
+    // A server that has seen enough answers and stops reading: its answer says why.
+    if send.write_all(file).await.is_ok() {
+        let _ = send.finish();
+    }
+    reply().await
+}
+
+async fn connect(server: &str, fingerprint: [u8; 32], alpn: &[u8]) -> anyhow::Result<(Endpoint, Connection)> {
     let addr = resolve(server).await.ok_or_else(|| anyhow!("nie znaleziono serwera {server}"))?;
     let bind: SocketAddr =
         if addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let mut endpoint = Endpoint::client(bind).context("nie udało się otworzyć gniazda")?;
-    endpoint.set_default_client_config(client_config_with_alpn(fingerprint, UPDATE_ALPN)?);
+    endpoint.set_default_client_config(client_config_with_alpn(fingerprint, alpn)?);
     let conn = endpoint
         .connect(addr, SERVER_NAME)
         .context("brak połączenia z serwerem")?

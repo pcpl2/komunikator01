@@ -54,6 +54,11 @@ struct Cli {
     /// Close the window program (for the same --data-dir) first; it is refused while it runs
     #[arg(long)]
     check_update: bool,
+    /// Hand the signed release in this directory (manifest.bin and the file it names) to the
+    /// server, for everyone to update to, and exit (the server from --server/--fingerprint, or
+    /// the one built into the program)
+    #[arg(long, value_name = "DIR")]
+    publish: Option<std::path::PathBuf>,
 }
 
 #[cfg(windows)]
@@ -77,6 +82,9 @@ fn main() -> anyhow::Result<()> {
     }
     if cli.check_update {
         return check_update(&cli);
+    }
+    if let Some(dir) = &cli.publish {
+        return publish(&cli, dir);
     }
     use client_core::net::session::Credentials;
     use client_core::settings::SettingsStore;
@@ -797,6 +805,62 @@ fn check_update(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Hands the release in `dir` to the server and checks that clients are now offered it.
+#[cfg(windows)]
+fn publish(cli: &Cli, dir: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use client_core::update;
+
+    let server = cli.server.clone().or_else(client_win::defaults::server);
+    let fingerprint = cli.fingerprint.clone().or_else(client_win::defaults::fingerprint);
+    let (Some(server), Some(fingerprint)) = (server, fingerprint) else {
+        anyhow::bail!("ten program nie ma wbudowanego serwera: podaj --server i --fingerprint");
+    };
+    let fingerprint =
+        protocol::parse_fingerprint(&fingerprint).context("odcisk musi mieć 64 znaki szesnastkowe")?;
+    let (name, manifest, file) = read_release(dir)?;
+    println!("wysyłanie {name} ({} bajtów) na serwer…", file.len());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let reply = rt
+        .block_on(update::publish(&server, fingerprint, &manifest, &file))
+        .context("nie udało się wysłać wydania (serwer 0.1.1 i starsze go nie przyjmują)")?;
+    println!("{}", publish_result(reply).map_err(anyhow::Error::msg)?);
+    let offered = rt.block_on(update::fetch_manifest(&server, fingerprint))?;
+    anyhow::ensure!(offered.as_ref() == Some(&manifest), "serwer podaje programom inne wydanie niż wysłane");
+    println!("programy zaktualizują się przy starcie albo w ciągu 6 godzin");
+    Ok(())
+}
+
+/// The release `komunikator-release sign` left in `dir`: the file's name, the manifest, the file.
+fn read_release(dir: &std::path::Path) -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
+    use anyhow::Context;
+    let read = |name: &str| std::fs::read(dir.join(name)).with_context(|| format!("nie można odczytać {name}"));
+    let manifest = read("manifest.bin")?;
+    let name = protocol::update::unverified_file_name(&manifest)
+        .filter(|n| protocol::update::plain_file_name(n))
+        .context("manifest.bin jest uszkodzony")?;
+    let file = read(&name)?;
+    Ok((name, manifest, file))
+}
+
+fn publish_result(reply: protocol::update::PublishReply) -> Result<&'static str, &'static str> {
+    use protocol::update::PublishReply::*;
+    match reply {
+        Published => Ok("serwer przyjął wydanie"),
+        AlreadyPublished => Ok("serwer ma już to wydanie"),
+        Disabled => Err("serwer zbudowano bez klucza wydań, więc nie przyjmuje wydań"),
+        Rejected => Err("serwer odrzucił wydanie: podpis nie pasuje do jego klucza wydań"),
+        NotNewer => Err("serwer ma już tę samą albo nowszą wersję"),
+        Busy => Err("serwer odbiera właśnie inne wydanie, spróbuj za chwilę"),
+        WrongFile => Err("plik dotarł uszkodzony albo nie pasuje do manifestu"),
+        Storage => Err(
+            "serwer nie może zapisać wydania w katalogu updates: usuń „:ro” przy ./updates w docker-compose.yml \
+             i wykonaj `sudo chown -R 65532 updates`",
+        ),
+        Send => Err("niezrozumiała odpowiedź serwera"),
+    }
+}
+
 /// The server to update from: given on the command line (an invite carries one too), else the
 /// saved account's.
 #[cfg(windows)]
@@ -830,6 +894,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_directory_is_read_by_its_manifest() {
+        use protocol::update::{sign_manifest, Manifest, Version};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_release(dir.path()).is_err(), "no manifest");
+        let put = |file: &str| {
+            let version = Version { major: 0, minor: 2, patch: 0 };
+            let m = Manifest { version, file: file.into(), size: 3, sha256: [0; 32] };
+            std::fs::write(dir.path().join("manifest.bin"), sign_manifest(&ed25519_dalek::SigningKey::from_bytes(&[1; 32]), &m)).unwrap();
+        };
+        put("komunikator-0.2.0.exe");
+        assert!(read_release(dir.path()).unwrap_err().to_string().contains("komunikator-0.2.0.exe"), "no file");
+        std::fs::write(dir.path().join("komunikator-0.2.0.exe"), b"exe").unwrap();
+        let (name, _, file) = read_release(dir.path()).unwrap();
+        assert_eq!((name.as_str(), &file[..]), ("komunikator-0.2.0.exe", &b"exe"[..]));
+        put("../secret");
+        assert!(read_release(dir.path()).is_err(), "never outside the directory");
+    }
 
     #[test]
     fn missing_key_text_does_not_suggest_plaintext_audio() {

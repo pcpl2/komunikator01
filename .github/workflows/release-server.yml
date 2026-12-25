@@ -43,6 +43,14 @@ jobs:
           bash .github/scripts/set-version.sh server "$VERSION"
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/komunikator-server" >> "$GITHUB_OUTPUT"
 
+      # Klucz publiczny wbudowywany w serwer, który po nim poznaje wydania klienta; skąd się bierze, opisuje skrypt.
+      - name: Klucz wydań
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+        run: bash .github/scripts/release-key.sh
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Testy

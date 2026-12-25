@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod conn;
+mod publish;
 pub mod room;
 mod slots;
 pub mod store;
@@ -59,7 +60,19 @@ impl RunningServer {
     }
 }
 
+/// The release public key: the client's, filled in by the release workflow. The committed
+/// placeholder means this server takes no releases over the network.
+const RELEASE_KEY: &str = include_str!("../../client-win/release-key.pub");
+
 pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
+    start_with_release_key(config, protocol::update::parse_release_key(RELEASE_KEY)).await
+}
+
+/// `start` for a server that takes new releases signed with `release_key`.
+pub async fn start_with_release_key(
+    config: ServerConfig,
+    release_key: Option<[u8; 32]>,
+) -> anyhow::Result<RunningServer> {
     // A data_dir the server cannot write (a host directory owned by root, mounted into the
     // container that runs as uid 65532) fails here; say what to fix.
     let in_data_dir = |e: anyhow::Error| {
@@ -105,6 +118,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         retired: Mutex::new(Default::default()),
         pending: slots::Slots::new(PENDING_PER_IP, PENDING_TOTAL),
         updates: Arc::new(updates::Host::new(&config.data_dir)),
+        publish: Arc::new(publish::Inbox::new(&config.data_dir, release_key)),
     });
     let watcher = tokio::spawn(conn::watch_store(shared.clone()));
     let accept_endpoint = endpoint.clone();
@@ -162,7 +176,7 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// TLS 1.3 + ALPN + transport limits for the relay endpoint. The same port also serves the
-/// update channel, told apart by its own ALPN.
+/// update channel and takes new releases, each told apart by its own ALPN.
 pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -171,7 +185,8 @@ pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::Serv
             vec![identity.cert.clone()],
             PrivateKeyDer::Pkcs8(identity.key.clone_key()),
         )?;
-    tls.alpn_protocols = vec![protocol::ALPN.to_vec(), protocol::update::UPDATE_ALPN.to_vec()];
+    tls.alpn_protocols =
+        [protocol::ALPN, protocol::update::UPDATE_ALPN, protocol::update::PUBLISH_ALPN].map(<[u8]>::to_vec).into();
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     let mut transport = quinn::TransportConfig::default();
@@ -179,7 +194,7 @@ pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::Serv
     transport.max_idle_timeout(Some(Duration::from_millis(protocol::IDLE_TIMEOUT_MS).try_into()?));
     transport.datagram_receive_buffer_size(Some(64 * 1024));
     // Anyone can connect, and quinn keeps whatever arrives on streams nobody reads (by default
-    // up to 250 MB per connection). Both channels use exactly one stream, opened by the client.
+    // up to 250 MB per connection). Every channel uses exactly one stream, opened by the client.
     transport.max_concurrent_bidi_streams(1u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
     transport.stream_receive_window(RECEIVE_WINDOW.into());

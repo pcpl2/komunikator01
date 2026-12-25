@@ -1,5 +1,4 @@
-//! Signed release manifest. The release key stays offline; the server only hosts files, so a
-//! client trusts nothing it downloads until this signature and the file hash check out.
+//! Signed release manifest. The server never has the secret release key, so a client trusts nothing it downloads until this signature and the file hash check out.
 
 use std::fmt;
 
@@ -8,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// Frozen forever: the update channel must work with any protocol version.
 pub const UPDATE_ALPN: &[u8] = b"komunikator-update/1";
+/// Handing a new release to the server (docs/updates.md); separate, so the channel above stays frozen.
+pub const PUBLISH_ALPN: &[u8] = b"komunikator-publish/1";
 pub const MAX_MANIFEST: usize = 4096;
 pub const MAX_RELEASE_SIZE: u64 = 64 * 1024 * 1024;
 /// Starts the marker built into the window program: `<prefix><x.y.z>:KEY:<release key hex>\0`.
@@ -77,6 +78,51 @@ pub fn plain_file_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// The name every release file has, on the server too.
+pub fn release_file_name(version: Version) -> String {
+    format!("komunikator-{version}.exe")
+}
+
+/// The key in the text of `release-key.pub`: 64 hex chars on the first line that is not a
+/// comment. All zeros (the committed placeholder) mean there is none.
+pub fn parse_release_key(text: &str) -> Option<[u8; 32]> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    crate::parse_fingerprint(line).filter(|k| *k != [0; 32])
+}
+
+/// The server's one-byte answers on the publish channel; the numbers are frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PublishReply {
+    /// The manifest is accepted: send the file.
+    Send = 0,
+    /// The release is out.
+    Published = 1,
+    /// The server already has exactly this release.
+    AlreadyPublished = 2,
+    /// The server was built without a release key.
+    Disabled = 3,
+    /// Not a manifest signed with the release key.
+    Rejected = 4,
+    /// The server's release is the same version or newer.
+    NotNewer = 5,
+    /// Another release is being received.
+    Busy = 6,
+    /// The file is not the one the manifest describes.
+    WrongFile = 7,
+    /// The server could not write the release.
+    Storage = 8,
+}
+
+impl PublishReply {
+    pub fn from_byte(b: u8) -> Option<PublishReply> {
+        use PublishReply::*;
+        [Send, Published, AlreadyPublished, Disabled, Rejected, NotNewer, Busy, WrongFile, Storage]
+            .into_iter()
+            .find(|r| *r as u8 == b)
+    }
+}
+
 fn signed_message(body: &[u8]) -> Vec<u8> {
     [DOMAIN, body].concat()
 }
@@ -114,8 +160,8 @@ pub fn verify_manifest(public: &[u8; 32], bytes: &[u8]) -> Result<Manifest, Upda
     Ok(m)
 }
 
-/// The manifest's `file` field with the signature unchecked. Only for the server, which has no
-/// key and needs nothing but the name of the one file it may serve; clients use `verify_manifest`.
+/// The manifest's `file` field with the signature unchecked. Only for finding
+/// the one file to serve or to send; whoever installs or accepts a release uses `verify_manifest`.
 pub fn unverified_file_name(bytes: &[u8]) -> Option<String> {
     if bytes.len() > MAX_MANIFEST {
         return None;
@@ -137,6 +183,17 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[7; 32])
+    }
+
+    #[test]
+    fn publish_replies_are_frozen() {
+        for b in 0..=8 {
+            assert_eq!(PublishReply::from_byte(b).map(|r| r as u8), Some(b));
+        }
+        assert_eq!(PublishReply::from_byte(9), None);
+        assert_eq!(PublishReply::Published as u8, 1);
+        assert_eq!(PublishReply::Storage as u8, 8);
+        assert_eq!(PUBLISH_ALPN, b"komunikator-publish/1");
     }
 
     fn manifest(file: &str) -> Manifest {

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use ed25519_dalek::SigningKey;
-use protocol::update::{sign_manifest, Manifest, Version, MAX_RELEASE_SIZE, RELEASE_MARKER_PREFIX};
+use protocol::update::{release_file_name, sign_manifest, Manifest, Version, MAX_RELEASE_SIZE, RELEASE_MARKER_PREFIX};
 use sha2::{Digest, Sha256};
 
 /// Lowercase hex, the format of the secret file and of `release-key.pub`.
@@ -131,7 +131,7 @@ pub fn sign(key: &Path, exe: &Path, version: Option<&str>, out: &Path) -> anyhow
         to_hex(&ours)
     );
     let version = marker.version;
-    let file = format!("komunikator-{version}.exe");
+    let file = release_file_name(version);
     let manifest = Manifest { version, file, size: bytes.len() as u64, sha256: Sha256::digest(&bytes).into() };
     std::fs::create_dir_all(out)?;
     std::fs::write(out.join(&manifest.file), &bytes)?;
