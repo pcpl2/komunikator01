@@ -5,6 +5,7 @@ use windows::Win32::Media::Audio::{eRender, IAudioRenderClient};
 use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::{open_stream, Stream};
+use crate::supervisor::Target;
 use crate::{AudioError, FrameSink};
 use client_core::audio::frame::{Pcm, FRAME_SAMPLES};
 
@@ -18,9 +19,9 @@ pub struct WasapiRender {
 }
 
 impl WasapiRender {
-    /// None opens the default communications output.
-    pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
-        let stream = open_stream(eRender, device_id, BUFFER_MS)?;
+    /// `Target::Default` is the default communications output.
+    pub fn open(target: Target) -> Result<Self, AudioError> {
+        let stream = open_stream(eRender, target, BUFFER_MS)?;
         unsafe {
             let render: IAudioRenderClient = stream.client.GetService()?;
             let buffer_frames = stream.client.GetBufferSize()?;

@@ -175,3 +175,19 @@ async fn member_rejoining_is_heard_again() {
     let to_a = exchange_within(&b, &mut a, 100, b"hej", wait).await;
     assert_eq!(to_a.map(|f| f.0), Some(b2_id), "rejoined member is not heard");
 }
+
+#[tokio::test]
+async fn the_first_login_lands_in_the_room_asked_for() {
+    use client_core::net::session::{spawn_session, SessionParams};
+    use protocol::RoomChoice;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = server::start(config(&dir, 0)).await.unwrap();
+    let dev = Device::new();
+    let p = params(srv.local_addr().to_string(), srv.fingerprint(), "ala", "x", &dev);
+    let p = SessionParams { room: RoomChoice::Nowhere, ..p };
+    let mut a = spawn_session(&tokio::runtime::Handle::current(), p);
+    match wait_for(&mut a, Duration::from_secs(5), |e| matches!(e, SessionEvent::Connected { .. })).await {
+        Some(SessionEvent::Connected { room, .. }) => assert_eq!(room, None),
+        other => panic!("expected Connected, got {other:?}"),
+    }
+}

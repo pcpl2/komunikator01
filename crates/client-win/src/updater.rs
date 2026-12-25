@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use client_core::app::Resume;
 use protocol::update::{Manifest, Version, RELEASE_MARKER_PREFIX};
+use protocol::RoomChoice;
 
 /// The release public key: 64 hex chars on the first line that is not a comment. All zeros
 /// (the committed placeholder) means this build does not update itself.
@@ -17,6 +19,9 @@ pub const RELEASE_KEY: &str = include_str!("../release-key.pub");
 
 const UPDATED_FLAG: &str = "--updated";
 const MINIMIZED_FLAG: &str = "--minimized";
+/// Starts every argument that carries the state of the previous copy (declared in gui_main).
+const RESUME_PREFIX: &str = "--resume-";
+const NO_ROOM: &str = "none";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MARKER_KEY: &[u8] = b":KEY:";
@@ -190,11 +195,12 @@ pub fn cleanup_on_start(exe: &Path) {
 }
 
 /// Starts the updated exe on its own, with the same arguments plus `--updated` (and
-/// `--minimized` when the window was out of sight); the caller then exits (after releasing
+/// `--minimized` when the window was out of sight, and the `--resume-…` ones: a restart nobody
+/// asked for must not turn the microphone back on); the caller then exits (after releasing
 /// anything the new copy needs, like the single-instance guard).
-pub fn restart(exe: &Path, args: &[OsString], minimized: bool) -> io::Result<()> {
+pub fn restart(exe: &Path, args: &[OsString], minimized: bool, resume: Resume) -> io::Result<()> {
     let mut cmd = Command::new(exe);
-    cmd.args(restart_args(args, minimized));
+    cmd.args(restart_args(args, minimized, resume));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -202,6 +208,14 @@ pub fn restart(exe: &Path, args: &[OsString], minimized: bool) -> io::Result<()>
         cmd.creation_flags(DETACHED_PROCESS);
     }
     cmd.spawn().map(drop)
+}
+
+/// The room in a `--resume-room` argument; anything unreadable means the default room.
+pub fn parse_resume_room(s: &str) -> RoomChoice {
+    if s == NO_ROOM {
+        return RoomChoice::Nowhere;
+    }
+    s.parse().map_or(RoomChoice::Default, RoomChoice::Room)
 }
 
 /// The exe already is the release `m` describes. Then installing it again would only restart
@@ -212,11 +226,25 @@ pub fn release_in_place(exe: &Path, m: &Manifest) -> bool {
 
 /// The same arguments with `--updated` once, and `--minimized` once exactly when the window
 /// was hidden or minimised: a restart must not pop up over a game.
-fn restart_args(args: &[OsString], minimized: bool) -> Vec<OsString> {
-    let mut out: Vec<OsString> =
-        args.iter().filter(|a| *a != UPDATED_FLAG && *a != MINIMIZED_FLAG).cloned().collect();
+fn restart_args(args: &[OsString], minimized: bool, resume: Resume) -> Vec<OsString> {
+    // What an earlier restart passed on is out of date by now.
+    let stale = |a: &OsString| {
+        a == UPDATED_FLAG || a == MINIMIZED_FLAG || a.to_str().is_some_and(|a| a.starts_with(RESUME_PREFIX))
+    };
+    let mut out: Vec<OsString> = args.iter().filter(|a| !stale(a)).cloned().collect();
     if minimized {
         out.push(MINIMIZED_FLAG.into());
+    }
+    if resume.muted {
+        out.push(format!("{RESUME_PREFIX}muted").into());
+    }
+    if resume.deafened {
+        out.push(format!("{RESUME_PREFIX}deafened").into());
+    }
+    match resume.room {
+        RoomChoice::Default => {}
+        RoomChoice::Nowhere => out.push(format!("{RESUME_PREFIX}room={NO_ROOM}").into()),
+        RoomChoice::Room(id) => out.push(format!("{RESUME_PREFIX}room={id}").into()),
     }
     out.push(UPDATED_FLAG.into());
     out
@@ -370,18 +398,41 @@ mod tests {
     #[test]
     fn restart_args_carry_the_updated_flag_once() {
         let args: Vec<OsString> = ["--minimized", "--updated", "--data-dir", "x"].map(OsString::from).into();
-        assert_eq!(restart_args(&args, true), ["--data-dir", "x", "--minimized", "--updated"].map(OsString::from));
+        assert_eq!(restart_args(&args, true, Resume::default()), ["--data-dir", "x", "--minimized", "--updated"].map(OsString::from));
     }
 
     #[test]
     fn restart_starts_minimized_when_the_window_was_out_of_sight() {
         let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         // Hidden in the tray or minimised over a game: the new copy must not pop up.
-        assert_eq!(restart_args(&os(&["--data-dir", "x"]), true), os(&["--data-dir", "x", "--minimized", "--updated"]));
-        assert_eq!(restart_args(&os(&["--minimized", "--minimized"]), true), os(&["--minimized", "--updated"]));
+        assert_eq!(restart_args(&os(&["--data-dir", "x"]), true, Resume::default()), os(&["--data-dir", "x", "--minimized", "--updated"]));
+        assert_eq!(restart_args(&os(&["--minimized", "--minimized"]), true, Resume::default()), os(&["--minimized", "--updated"]));
         // On screen: it comes back on screen, even if it was started minimised.
-        assert_eq!(restart_args(&os(&["--minimized", "--data-dir", "x"]), false), os(&["--data-dir", "x", "--updated"]));
-        assert_eq!(restart_args(&[], false), os(&["--updated"]));
+        assert_eq!(restart_args(&os(&["--minimized", "--data-dir", "x"]), false, Resume::default()), os(&["--data-dir", "x", "--updated"]));
+        assert_eq!(restart_args(&[], false, Resume::default()), os(&["--updated"]));
+    }
+
+    #[test]
+    fn restart_keeps_mute_deafen_and_room() {
+        let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let away = Resume { muted: true, deafened: true, room: RoomChoice::Nowhere };
+        let first = restart_args(&os(&["--data-dir", "x"]), false, away);
+        assert_eq!(
+            first,
+            os(&["--data-dir", "x", "--resume-muted", "--resume-deafened", "--resume-room=none", "--updated"])
+        );
+        // The next update starts from these arguments: only the state of now counts.
+        let now = Resume { muted: false, deafened: false, room: RoomChoice::Room(7) };
+        assert_eq!(restart_args(&first, false, now), os(&["--data-dir", "x", "--resume-room=7", "--updated"]));
+    }
+
+    #[test]
+    fn resume_room_reads_back() {
+        assert_eq!(parse_resume_room("none"), RoomChoice::Nowhere);
+        assert_eq!(parse_resume_room("7"), RoomChoice::Room(7));
+        for bad in ["", "-1", "x", "99999999999"] {
+            assert_eq!(parse_resume_room(bad), RoomChoice::Default, "{bad:?}");
+        }
     }
 
     #[test]

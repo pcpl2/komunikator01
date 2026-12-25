@@ -18,6 +18,14 @@ struct Cli {
     /// Started by a self-update (shows the new version)
     #[arg(long, hide = true)]
     updated: bool,
+    /// State carried over a self-update (src/updater.rs, `restart_args`)
+    #[arg(long, hide = true)]
+    resume_muted: bool,
+    #[arg(long, hide = true)]
+    resume_deafened: bool,
+    /// Room number or "none"
+    #[arg(long, hide = true)]
+    resume_room: Option<String>,
 }
 
 /// Lets `komunikator-release sign` recognise this program and read its version and key.
@@ -35,8 +43,18 @@ fn main() {
         )
         .init();
     let cli = Cli::parse();
-    let code =
-        run(Options { minimized: cli.minimized, data_dir: cli.data_dir, smoke: cli.smoke, updated: cli.updated });
+    let resume = client_core::app::Resume {
+        muted: cli.resume_muted,
+        deafened: cli.resume_deafened,
+        room: cli.resume_room.as_deref().map_or(protocol::RoomChoice::Default, client_win::updater::parse_resume_room),
+    };
+    let code = run(Options {
+        minimized: cli.minimized,
+        data_dir: cli.data_dir,
+        smoke: cli.smoke,
+        updated: cli.updated,
+        resume,
+    });
     std::process::exit(code);
 }
 

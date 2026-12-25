@@ -1,13 +1,35 @@
 //! Who is speaking right now, for the UI: written by the audio threads, polled by the
 //! UI thread. Fixed atomic slots, so the audio threads never lock or allocate.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use protocol::MemberId;
 
 const SLOTS: usize = 32;
 /// A voice counts as speaking for this many frames (300 ms) after it was last heard.
 const SPEAKING_FRAMES: u32 = 15;
+
+/// How the stream to a microphone or speakers is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeviceState {
+    /// Open, or not tried yet.
+    Ok,
+    /// The chosen device cannot be opened; the default one is used in its place.
+    Fallback,
+    /// Nothing could be opened.
+    Missing,
+}
+
+impl DeviceState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => DeviceState::Fallback,
+            2 => DeviceState::Missing,
+            _ => DeviceState::Ok,
+        }
+    }
+}
 
 /// Speaking state of everyone else (written by render) and of the local microphone
 /// (written by capture). Id 0 is never a member and marks a free slot.
@@ -17,6 +39,8 @@ pub struct Activity {
     frame: AtomicU32,
     me_speaking: AtomicBool,
     mic_level_bits: AtomicU32,
+    mic: AtomicU8,
+    speakers: AtomicU8,
 }
 
 impl Default for Activity {
@@ -33,6 +57,8 @@ impl Activity {
             frame: AtomicU32::new(0),
             me_speaking: AtomicBool::new(false),
             mic_level_bits: AtomicU32::new((-100.0f32).to_bits()),
+            mic: AtomicU8::new(DeviceState::Ok as u8),
+            speakers: AtomicU8::new(DeviceState::Ok as u8),
         }
     }
 
@@ -89,6 +115,24 @@ impl Activity {
         self.me_speaking.load(Ordering::Relaxed)
     }
 
+    /// Capture thread: the outcome of opening the microphone.
+    pub fn set_mic(&self, s: DeviceState) {
+        self.mic.store(s as u8, Ordering::Relaxed);
+    }
+
+    /// Render thread: the outcome of opening the speakers.
+    pub fn set_speakers(&self, s: DeviceState) {
+        self.speakers.store(s as u8, Ordering::Relaxed);
+    }
+
+    pub fn mic(&self) -> DeviceState {
+        DeviceState::from_u8(self.mic.load(Ordering::Relaxed))
+    }
+
+    pub fn speakers(&self) -> DeviceState {
+        DeviceState::from_u8(self.speakers.load(Ordering::Relaxed))
+    }
+
     pub fn mic_level_dbfs(&self) -> f32 {
         f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed))
     }
@@ -134,6 +178,17 @@ mod tests {
         assert!(heard.contains(&100));
         assert!(!heard.contains(&1));
         assert_eq!(heard.len(), SLOTS);
+    }
+
+    #[test]
+    fn device_states_are_kept_apart() {
+        let a = Activity::new();
+        assert_eq!((a.mic(), a.speakers()), (DeviceState::Ok, DeviceState::Ok));
+        a.set_mic(DeviceState::Fallback);
+        a.set_speakers(DeviceState::Missing);
+        assert_eq!((a.mic(), a.speakers()), (DeviceState::Fallback, DeviceState::Missing));
+        a.set_mic(DeviceState::Ok);
+        assert_eq!((a.mic(), a.speakers()), (DeviceState::Ok, DeviceState::Missing));
     }
 
     #[test]

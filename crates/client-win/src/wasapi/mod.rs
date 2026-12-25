@@ -29,6 +29,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::CreateEventW;
 
+use crate::supervisor::Target;
 use crate::AudioError;
 use client_core::audio::frame::SAMPLE_RATE;
 
@@ -62,32 +63,18 @@ impl Drop for Stream {
     }
 }
 
-/// Opens `device_id` (or the default communications device) for 48 kHz mono f32.
+/// Opens `target` (the default means the communications one) for 48 kHz mono f32.
 /// `buffer_ms` is the requested WASAPI buffer length.
-fn open_stream(flow: EDataFlow, device_id: Option<&str>, buffer_ms: i64) -> Result<Stream, AudioError> {
+fn open_stream(flow: EDataFlow, target: Target, buffer_ms: i64) -> Result<Stream, AudioError> {
     unsafe {
         // S_FALSE (already initialized on this thread) is fine.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device: IMMDevice = match device_id {
-            Some(id) => enumerator.GetDevice(&HSTRING::from(id))?,
-            None => enumerator.GetDefaultAudioEndpoint(flow, eCommunications)?,
+        let device: IMMDevice = match target {
+            Target::Chosen(id) => enumerator.GetDevice(&HSTRING::from(id))?,
+            Target::Default | Target::InsteadOf(_) => enumerator.GetDefaultAudioEndpoint(flow, eCommunications)?,
         };
-        let mut client = None;
-        for &options in processing_options(flow) {
-            match init_client(&device, options, buffer_ms) {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
-                // Not every driver offers raw capture; the processed stream still works.
-                Err(e) if options == AUDCLNT_STREAMOPTIONS_RAW => {
-                    tracing::info!("raw microphone not available, using Windows processing: {e}")
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let client = client.ok_or_else(|| AudioError::Other("no stream options left".into()))?;
+        let client = init_any(&device, flow, buffer_ms)?;
 
         // A communications stream would otherwise make Windows lower the game's volume.
         // Best effort: failing here must not keep the device from opening.
@@ -98,9 +85,15 @@ fn open_stream(flow: EDataFlow, device_id: Option<&str>, buffer_ms: i64) -> Resu
             tracing::warn!("cannot opt out of ducking: {e}");
         }
 
-        let tracker = match device_id {
-            Some(_) => None,
-            None => Some(DefaultTracker { enumerator, flow, id: device_id_of(&device)?, frames: 0 }),
+        let wanted = match target {
+            Target::InsteadOf(id) => Some(Wanted { id: HSTRING::from(id), buffer_ms, checks_to_skip: 0 }),
+            Target::Default | Target::Chosen(_) => None,
+        };
+        let tracker = match target {
+            Target::Chosen(_) => None,
+            Target::Default | Target::InsteadOf(_) => {
+                Some(DefaultTracker { enumerator, flow, id: device_id_of(&device)?, frames: 0, wanted })
+            }
         };
         let event = CreateEventW(None, false, false, None)?;
         let stream = Stream { client: ManuallyDrop::new(client), event, tracker };
@@ -116,6 +109,21 @@ fn processing_options(flow: EDataFlow) -> &'static [AUDCLNT_STREAMOPTIONS] {
     } else {
         &[AUDCLNT_STREAMOPTIONS_NONE]
     }
+}
+
+/// A client on `device` with the first of the `processing_options` it accepts.
+unsafe fn init_any(device: &IMMDevice, flow: EDataFlow, buffer_ms: i64) -> Result<IAudioClient, AudioError> {
+    for &options in processing_options(flow) {
+        match init_client(device, options, buffer_ms) {
+            Ok(c) => return Ok(c),
+            // Not every driver offers raw capture; the processed stream still works.
+            Err(e) if options == AUDCLNT_STREAMOPTIONS_RAW => {
+                tracing::info!("raw microphone not available, using Windows processing: {e}")
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(AudioError::Other("no stream options left".into()))
 }
 
 /// A fresh client on `device`, initialized for 48 kHz mono f32 with `options`.
@@ -152,16 +160,50 @@ unsafe fn init_client(
 }
 
 /// Notices when Windows switches the default communications device (e.g. a headset is
-/// plugged in), so a stream opened on "the default" can follow it.
+/// plugged in), so a stream opened on "the default" can follow it, and when the chosen device
+/// it stands in for is back.
 struct DefaultTracker {
     enumerator: IMMDeviceEnumerator,
     flow: EDataFlow,
     id: String,
     frames: u32,
+    /// The chosen device this stream stands in for.
+    wanted: Option<Wanted>,
+}
+
+struct Wanted {
+    id: HSTRING,
+    buffer_ms: i64,
+    checks_to_skip: u32,
 }
 
 /// Check about once a second (50 frames of 20 ms).
 const DEFAULT_CHECK_FRAMES: u32 = 50;
+/// After the chosen device was there but did not open (say, another program holds it), wait
+/// this many checks: opening is slow for an audio thread.
+const WANTED_BACKOFF_CHECKS: u32 = 10;
+
+impl Wanted {
+    /// Whether the device opens again. Tried for real: switching to one that is listed but
+    /// does not work would only interrupt the sound over and over.
+    fn is_back(&mut self, enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> bool {
+        if self.checks_to_skip > 0 {
+            self.checks_to_skip -= 1;
+            return false;
+        }
+        unsafe {
+            let Ok(device) = enumerator.GetDevice(&self.id) else { return false };
+            if !device.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE) {
+                return false;
+            }
+            let opens = init_any(&device, flow, self.buffer_ms).is_ok();
+            if !opens {
+                self.checks_to_skip = WANTED_BACKOFF_CHECKS;
+            }
+            opens
+        }
+    }
+}
 
 impl DefaultTracker {
     fn changed(&mut self) -> bool {
@@ -170,6 +212,9 @@ impl DefaultTracker {
             return false;
         }
         self.frames = 0;
+        if self.wanted.as_mut().is_some_and(|w| w.is_back(&self.enumerator, self.flow)) {
+            return true;
+        }
         let current = unsafe { self.enumerator.GetDefaultAudioEndpoint(self.flow, eCommunications) }
             .and_then(|d| device_id_of(&d));
         matches!(current, Ok(id) if id != self.id)

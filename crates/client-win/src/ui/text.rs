@@ -97,6 +97,11 @@ pub fn status_text(s: &Status) -> String {
     }
 }
 
+/// The notice part of the status bar: device trouble first, as long as it lasts.
+pub fn notice_text(trouble: Option<&str>, notice: Option<&str>) -> String {
+    trouble.into_iter().chain(notice).collect::<Vec<_>>().join(" · ")
+}
+
 pub fn tray_state(v: &View) -> TrayState {
     if v.status != Status::Connected {
         TrayState::Disconnected
@@ -183,6 +188,7 @@ mod tests {
             muted: false,
             deafened: false,
             notice: None,
+            audio_trouble: None,
         }
     }
 
@@ -286,6 +292,17 @@ mod tests {
         assert_eq!((tray_state(&v), tray_tip(&v)), (TrayState::Disconnected, "Komunikator — rozłączono"));
         let v = view(Status::Connecting);
         assert_eq!(tray_state(&v), TrayState::Disconnected);
+    }
+
+    #[test]
+    fn device_trouble_and_notices_share_the_status_bar() {
+        assert_eq!(notice_text(None, None), "");
+        assert_eq!(notice_text(None, Some("nazwa zajęta")), "nazwa zajęta");
+        assert_eq!(notice_text(Some("mikrofon niedostępny"), None), "mikrofon niedostępny");
+        assert_eq!(
+            notice_text(Some("mikrofon niedostępny"), Some("nazwa zajęta")),
+            "mikrofon niedostępny · nazwa zajęta"
+        );
     }
 
     #[test]

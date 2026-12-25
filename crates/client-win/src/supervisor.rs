@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use client_core::audio::activity::DeviceState;
 use client_core::audio::frame::Pcm;
 
 use crate::{AudioError, FrameSink, FrameSource};
@@ -9,6 +10,36 @@ use crate::{AudioError, FrameSink, FrameSource};
 const RETRY_EVERY: Duration = Duration::from_secs(1);
 /// While no device is open, each call waits one frame so the audio loop keeps its pace.
 const IDLE_FRAME: Duration = Duration::from_millis(20);
+
+/// Which device to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target<'a> {
+    /// The system default; the stream follows it when it changes.
+    Default,
+    /// The one the user chose.
+    Chosen(&'a str),
+    /// The system default while this chosen one is away; the stream also ends (see
+    /// `device_changed`) once the chosen one works again.
+    InsteadOf(&'a str),
+}
+
+/// Opens the `chosen` device, or the default one when it cannot be opened, and reports how
+/// it went.
+pub fn open_or_default<T>(
+    chosen: Option<&str>,
+    report: impl Fn(DeviceState),
+    mut open: impl FnMut(Target) -> Result<T, AudioError>,
+) -> Result<T, AudioError> {
+    let mut result = open(chosen.map_or(Target::Default, Target::Chosen));
+    let mut state = DeviceState::Ok;
+    if let (Some(id), Err(e)) = (chosen, &result) {
+        tracing::warn!("chosen audio device unavailable, trying the default one: {e:?}");
+        result = open(Target::InsteadOf(id));
+        state = DeviceState::Fallback;
+    }
+    report(if result.is_ok() { state } else { DeviceState::Missing });
+    result
+}
 
 /// Wraps a stream opener; on any stream error the stream is dropped and reopened
 /// at most once per second. Meanwhile reads yield silence and writes are dropped.
@@ -224,6 +255,45 @@ mod tests {
         s.read_frame(&mut out).unwrap();
         assert_eq!(opens.get(), 2, "reopened on the new default without waiting");
         assert_eq!(out[0], 0.5);
+    }
+
+    /// Opens with `working` devices only; returns the outcome, the states and the attempts.
+    fn try_open(chosen: Option<&str>, working: &[Target]) -> (Result<String, AudioError>, Vec<DeviceState>, Vec<String>) {
+        let states = std::cell::RefCell::new(Vec::new());
+        let mut tried = Vec::new();
+        let r = open_or_default(
+            chosen,
+            |s| states.borrow_mut().push(s),
+            |t| {
+                tried.push(format!("{t:?}"));
+                if working.contains(&t) { Ok(format!("{t:?}")) } else { Err(AudioError::DeviceInvalidated) }
+            },
+        );
+        (r, states.into_inner(), tried)
+    }
+
+    #[test]
+    fn the_chosen_device_is_used_while_it_works() {
+        let all = [Target::Default, Target::Chosen("usb"), Target::InsteadOf("usb")];
+        let (r, states, tried) = try_open(Some("usb"), &all);
+        assert_eq!((r.unwrap().as_str(), states), (r#"Chosen("usb")"#, vec![DeviceState::Ok]));
+        assert_eq!(tried.len(), 1);
+        let (r, states, _) = try_open(None, &all);
+        assert_eq!((r.unwrap().as_str(), states), ("Default", vec![DeviceState::Ok]));
+    }
+
+    #[test]
+    fn an_unplugged_chosen_device_falls_back_to_the_default() {
+        let (r, states, _) = try_open(Some("usb"), &[Target::Default, Target::InsteadOf("usb")]);
+        assert_eq!((r.unwrap().as_str(), states), (r#"InsteadOf("usb")"#, vec![DeviceState::Fallback]));
+    }
+
+    #[test]
+    fn no_working_device_is_reported() {
+        for chosen in [None, Some("usb")] {
+            let (r, states, _) = try_open(chosen, &[]);
+            assert_eq!((r, states), (Err(AudioError::DeviceInvalidated), vec![DeviceState::Missing]));
+        }
     }
 
     struct FakeSink(Rc<Cell<usize>>);

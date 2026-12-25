@@ -5,6 +5,7 @@ use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::{open_stream, Stream};
+use crate::supervisor::Target;
 use crate::{AudioError, FrameSource};
 use client_core::audio::frame::{Pcm, FRAME_SAMPLES};
 
@@ -22,9 +23,9 @@ pub struct WasapiCapture {
 }
 
 impl WasapiCapture {
-    /// `None` opens the default communications microphone.
-    pub fn open(device_id: Option<&str>) -> Result<Self, AudioError> {
-        let stream = open_stream(eCapture, device_id, BUFFER_MS)?;
+    /// `Target::Default` is the default communications microphone.
+    pub fn open(target: Target) -> Result<Self, AudioError> {
+        let stream = open_stream(eCapture, target, BUFFER_MS)?;
         unsafe {
             let capture: IAudioCaptureClient = stream.client.GetService()?;
             stream.client.Start()?;

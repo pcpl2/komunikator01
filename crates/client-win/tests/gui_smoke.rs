@@ -36,6 +36,8 @@ fn gui_smoke_starts_saves_and_exits() {
         .arg("--smoke")
         .arg("--data-dir")
         .arg(dir.path())
+        // As a self-update passes them on (updater::restart_args); an unknown one would not start.
+        .args(["--resume-muted", "--resume-deafened", "--resume-room=none", "--updated"])
         .spawn()
         .unwrap();
     let end = Instant::now() + Duration::from_secs(10);

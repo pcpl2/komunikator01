@@ -7,6 +7,7 @@ use client_core::audio::activity::Activity;
 use client_core::audio::volume::GainTable;
 use client_core::e2e::KnownDevices;
 use client_core::net::session::{spawn_session, Credentials, SessionHandle, SessionParams};
+use protocol::RoomChoice;
 
 use crate::engine::AudioEngine;
 use crate::identity_store::{load_or_create_identity, IdentityStatus};
@@ -58,12 +59,13 @@ impl Client {
 }
 
 /// Loads (or creates) the identity and trust store from `data_dir`, then starts the session
-/// and the audio engine. The notices are for the user, in Polish, in order.
+/// (in `room`) and the audio engine. The notices are for the user, in Polish, in order.
 pub fn start_client(
     rt: &tokio::runtime::Handle,
     data_dir: &Path,
     account: Account,
     audio: Audio,
+    room: RoomChoice,
 ) -> anyhow::Result<(Client, Vec<Notice>)> {
     let mut notices = Vec::new();
     let (identity, status) = load_or_create_identity(data_dir)?;
@@ -98,6 +100,7 @@ pub fn start_client(
             credentials: account.credentials,
             identity: Arc::new(identity),
             trust: trust.clone(),
+            room,
         },
     );
     // The session stops when the handle's stop sender drops, so only the channels move out.

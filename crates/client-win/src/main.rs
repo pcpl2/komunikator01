@@ -148,6 +148,7 @@ fn main() -> anyhow::Result<()> {
         &data_dir,
         account,
         startup::Audio { capture: cli.capture_device, render: cli.render_device, sensitivity: 0.5 },
+        protocol::RoomChoice::Default,
     )?;
     for n in notices {
         println!("{}", n.text);

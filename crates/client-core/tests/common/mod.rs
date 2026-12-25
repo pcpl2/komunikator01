@@ -58,6 +58,7 @@ pub fn params(server: String, fingerprint: [u8; 32], user: &str, pw: &str, dev: 
         credentials: Credentials::Password(pw.into()),
         identity: dev.identity.clone(),
         trust: dev.trust.clone(),
+        room: protocol::RoomChoice::Default,
     }
 }
 

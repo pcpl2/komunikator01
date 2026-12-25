@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::text::{
     chat_diff, chat_rows, deafen_label, member_text, mute_label, room_text, same_tree_shape,
-    status_text, TreeItem,
+    notice_text, status_text, TreeItem,
 };
 use super::theme;
 use super::wide::wide;
@@ -63,6 +63,7 @@ pub struct Render {
     status: String,
     view_notice: Option<String>,
     notice: Option<String>,
+    audio_trouble: Option<String>,
 }
 
 impl Render {
@@ -99,6 +100,10 @@ impl Render {
             self.view_notice = v.notice.clone();
             self.set_notice(c, v.notice.clone());
         }
+        if v.audio_trouble != self.audio_trouble {
+            self.audio_trouble = v.audio_trouble.clone();
+            self.draw_notice(c);
+        }
     }
 
     /// The links of the message shown on list row `row`.
@@ -127,9 +132,13 @@ impl Render {
 
     fn set_notice(&mut self, c: &Controls, n: Option<String>) {
         if n != self.notice {
-            set_part(c.status, 1, n.as_deref().unwrap_or(""));
             self.notice = n;
+            self.draw_notice(c);
         }
+    }
+
+    fn draw_notice(&self, c: &Controls) {
+        set_part(c.status, 1, &notice_text(self.audio_trouble.as_deref(), self.notice.as_deref()));
     }
 
     fn draw_tree(&mut self, tree: HWND, rooms: &[RoomView], my_room: Option<RoomId>) {

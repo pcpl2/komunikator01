@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol::{MemberId, RoomErrorReason, RoomId, PROTOCOL_VERSION};
+use protocol::{MemberId, RoomChoice, RoomErrorReason, RoomId, PROTOCOL_VERSION};
 
+use crate::audio::activity::DeviceState;
 use crate::chat::{find_links, sanitize_name};
 use crate::e2e::{E2eEvent, IdentityPublic, Trust};
 use crate::lobby::{Lobby, RoomChange};
@@ -108,6 +109,22 @@ pub struct View {
     pub muted: bool,
     pub deafened: bool,
     pub notice: Option<String>,
+    /// What is wrong with the audio devices, for as long as it is.
+    pub audio_trouble: Option<String>,
+}
+
+/// What a restart in the middle of a run (a self-update) must carry over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    pub muted: bool,
+    pub deafened: bool,
+    pub room: RoomChoice,
+}
+
+impl Default for Resume {
+    fn default() -> Self {
+        Self { muted: false, deafened: false, room: RoomChoice::Default }
+    }
 }
 
 /// What the E2E layer reported about a member of my room.
@@ -137,6 +154,8 @@ pub struct AppState {
     /// The last connected lobby had me in a room with someone else. Kept while reconnecting:
     /// a network blip in a call is still a call.
     in_conversation: bool,
+    /// Where I am, or was when last connected (or asked to be while offline).
+    room: RoomChoice,
 }
 
 impl AppState {
@@ -159,10 +178,12 @@ impl AppState {
                 muted: false,
                 deafened: false,
                 notice: None,
+                audio_trouble: None,
             },
             version: 0,
             dirty: false,
             in_conversation: false,
+            room: RoomChoice::Default,
         }
     }
 
@@ -262,8 +283,15 @@ impl AppState {
                 self.view.deafened = !self.view.deafened;
                 self.dirty = true;
             }
-            Action::JoinRoom(id) => out.push(Effect::Command(SessionCommand::JoinRoom(id))),
-            Action::LeaveRoom => out.push(Effect::Command(SessionCommand::LeaveRoom)),
+            // Connected, `finish` puts back the room the server last confirmed.
+            Action::JoinRoom(id) => {
+                self.room = RoomChoice::Room(id);
+                out.push(Effect::Command(SessionCommand::JoinRoom(id)));
+            }
+            Action::LeaveRoom => {
+                self.room = RoomChoice::Nowhere;
+                out.push(Effect::Command(SessionCommand::LeaveRoom));
+            }
             Action::CreateRoom(name) => {
                 // As the server will name it, so its announcement can be recognised.
                 let name = protocol::normalize_room_name(&name).unwrap_or(name);
@@ -316,6 +344,7 @@ impl AppState {
         self.e2e.clear();
         self.speaking.clear();
         self.pending_room = None;
+        self.room = RoomChoice::Default;
         self.set_status(Status::Connecting);
         self.finish();
     }
@@ -326,6 +355,32 @@ impl AppState {
         self.reset_session();
         self.set_status(Status::Fatal(reason));
         self.finish();
+    }
+
+    /// Starts as the previous copy of the program ended; call before the session starts.
+    pub fn resume(&mut self, r: Resume) {
+        self.view.muted = r.muted;
+        self.view.deafened = r.deafened;
+        self.room = r.room;
+        self.dirty = true;
+        self.finish();
+    }
+
+    /// What the next copy of the program should start with.
+    pub fn resume_state(&self) -> Resume {
+        Resume { muted: self.view.muted, deafened: self.view.deafened, room: self.room }
+    }
+
+    /// Whether the microphone and the speakers work; true when the view changed.
+    pub fn on_devices(&mut self, mic: DeviceState, speakers: DeviceState) -> bool {
+        let trouble = describe_devices(mic, speakers);
+        if trouble == self.view.audio_trouble {
+            return false;
+        }
+        self.view.audio_trouble = trouble;
+        self.dirty = true;
+        self.finish();
+        true
     }
 
     pub fn view(&self) -> &View {
@@ -481,6 +536,9 @@ impl AppState {
                 self.in_conversation = self.lobby.as_ref().is_some_and(|l| {
                     l.my_room().is_some() && l.members_in(l.my_room()).iter().any(|m| m.id != l.me())
                 });
+                if let Some(l) = &self.lobby {
+                    self.room = l.my_room().map_or(RoomChoice::Nowhere, RoomChoice::Room);
+                }
             }
             // A session ended for good keeps its last lobby on screen, but nobody hears me there.
             Status::Fatal(_) => self.in_conversation = false,
@@ -529,6 +587,21 @@ impl AppState {
             })
             .collect()
     }
+}
+
+fn describe_devices(mic: DeviceState, speakers: DeviceState) -> Option<String> {
+    let mic = match mic {
+        DeviceState::Ok => None,
+        DeviceState::Fallback => Some("wybrany mikrofon niedostępny, działa domyślny"),
+        DeviceState::Missing => Some("mikrofon niedostępny"),
+    };
+    let speakers = match speakers {
+        DeviceState::Ok => None,
+        DeviceState::Fallback => Some("wybrane głośniki niedostępne, działają domyślne"),
+        DeviceState::Missing => Some("głośniki niedostępne"),
+    };
+    let both: Vec<&str> = mic.into_iter().chain(speakers).collect();
+    (!both.is_empty()).then(|| both.join("; "))
 }
 
 pub fn describe_room_error(r: &RoomErrorReason) -> &'static str {
@@ -703,6 +776,61 @@ mod tests {
         assert_eq!(s.view().my_room, None);
         s.on_event(SessionEvent::Connecting);
         assert_eq!(s.view().status, Status::Connecting);
+    }
+
+    #[test]
+    fn a_restart_keeps_mute_deafen_and_room() {
+        let mut s = online();
+        assert_eq!(s.resume_state(), Resume { muted: false, deafened: false, room: RoomChoice::Room(10) });
+        s.on_action(Action::ToggleMute);
+        s.on_action(Action::ToggleDeafen);
+        s.on_event(SessionEvent::MemberMoved { id: 1, room: None });
+        let left = Resume { muted: true, deafened: true, room: RoomChoice::Nowhere };
+        assert_eq!(s.resume_state(), left);
+        // Offline the last room still counts.
+        s.on_event(SessionEvent::Disconnected { retry_in: Duration::from_secs(1) });
+        assert_eq!(s.resume_state(), left);
+
+        let mut next = state();
+        next.resume(left);
+        assert!(next.muted() && next.deafened() && next.view().muted && next.view().deafened);
+        // Another restart before the first login loses nothing.
+        assert_eq!(next.resume_state(), left);
+    }
+
+    #[test]
+    fn leaving_the_room_while_offline_survives_a_restart() {
+        let mut s = online();
+        s.on_event(SessionEvent::Disconnected { retry_in: Duration::from_secs(1) });
+        s.on_action(Action::LeaveRoom);
+        assert_eq!(s.resume_state().room, RoomChoice::Nowhere);
+    }
+
+    #[test]
+    fn another_account_starts_in_the_default_room_but_stays_muted() {
+        let mut s = online();
+        s.on_action(Action::ToggleMute);
+        s.reset_session();
+        assert_eq!(s.resume_state(), Resume { muted: true, deafened: false, room: RoomChoice::Default });
+    }
+
+    #[test]
+    fn device_trouble_is_shown_until_it_ends() {
+        use DeviceState::*;
+        let mut s = online();
+        assert!(!s.on_devices(Ok, Ok));
+        assert!(s.on_devices(Missing, Ok));
+        assert_eq!(s.view().audio_trouble.as_deref(), Some("mikrofon niedostępny"));
+        assert!(!s.on_devices(Missing, Ok), "nothing new to draw");
+        s.on_action(Action::CopyLink("a.pl".into()));
+        assert!(s.view().audio_trouble.is_some(), "another notice does not cover it");
+        assert!(s.on_devices(Fallback, Missing));
+        assert_eq!(
+            s.view().audio_trouble.as_deref(),
+            Some("wybrany mikrofon niedostępny, działa domyślny; głośniki niedostępne")
+        );
+        assert!(s.on_devices(Ok, Ok));
+        assert_eq!(s.view().audio_trouble, None);
     }
 
     #[test]

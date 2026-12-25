@@ -51,17 +51,21 @@ impl AudioEngine {
         gains: Arc<GainTable>,
         activity: Arc<Activity>,
     ) -> AudioEngine {
-        use crate::supervisor::Supervised;
+        use crate::supervisor::{open_or_default, Supervised};
         use crate::wasapi::{WasapiCapture, WasapiRender};
         use std::time::Instant;
 
-        let open_capture: CaptureOpener = Arc::new(|device| {
-            let device = device.map(str::to_owned);
-            Box::new(Supervised::new(move || WasapiCapture::open(device.as_deref()), Instant::now))
+        let states = activity.clone();
+        let open_capture: CaptureOpener = Arc::new(move |device| {
+            let (device, states) = (device.map(str::to_owned), states.clone());
+            let open = move || open_or_default(device.as_deref(), |s| states.set_mic(s), WasapiCapture::open);
+            Box::new(Supervised::new(open, Instant::now))
         });
-        let open_render: RenderOpener = Arc::new(|device| {
-            let device = device.map(str::to_owned);
-            Box::new(Supervised::new(move || WasapiRender::open(device.as_deref()), Instant::now))
+        let states = activity.clone();
+        let open_render: RenderOpener = Arc::new(move |device| {
+            let (device, states) = (device.map(str::to_owned), states.clone());
+            let open = move || open_or_default(device.as_deref(), |s| states.set_speakers(s), WasapiRender::open);
+            Box::new(Supervised::new(open, Instant::now))
         });
         AudioEngine::with_openers(
             open_capture,

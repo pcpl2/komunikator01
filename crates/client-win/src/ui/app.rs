@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use client_core::app::{describe_fatal, Action, AppState, Effect, Status, View};
+use client_core::app::{describe_fatal, Action, AppState, Effect, Resume, Status, View};
 use client_core::net::session::{Credentials, FatalReason, SessionCommand, SessionEvent};
 use client_core::settings::{Settings, SettingsStore};
 use client_core::update::{self, current_version, may_apply, CheckError, Decision};
@@ -41,6 +41,8 @@ pub struct Options {
     pub smoke: bool,
     /// Started by a self-update in place of the previous version.
     pub updated: bool,
+    /// What the previous version had on when the self-update replaced it.
+    pub resume: Resume,
 }
 
 /// Runs the GUI to the end; returns the process exit code.
@@ -122,8 +124,10 @@ pub fn run(opts: Options) -> i32 {
         }
     }
     let (events_tx, events) = mpsc::channel();
+    let mut state = AppState::with_clock(settings, Box::new(local_hm));
+    state.resume(opts.resume);
     let app = App {
-        state: AppState::with_clock(settings, Box::new(local_hm)),
+        state,
         store,
         vault,
         client: None,
@@ -187,11 +191,11 @@ pub fn run(opts: Options) -> i32 {
     let mut restart = None;
     window.with_app(|app| restart = app.installed_update());
     window.destroy();
-    if let Some((exe, minimized)) = restart {
+    if let Some((exe, minimized, resume)) = restart {
         // The new copy must find the single-instance name free.
         _guard = None;
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        if let Err(e) = updater::restart(&exe, &args, minimized) {
+        if let Err(e) = updater::restart(&exe, &args, minimized, resume) {
             message_box(
                 None,
                 &format!(
@@ -585,8 +589,9 @@ impl App {
             .ok_or_else(|| "brak konta albo nie da się odczytać zapisanego hasła".to_owned())?;
         let audio =
             Audio { capture: s.capture_device.clone(), render: s.render_device.clone(), sensitivity: s.vad_sensitivity };
+        let room = self.state.resume_state().room;
         let (mut client, notices) =
-            start_client(&self.rt, &self.data_dir, account, audio).map_err(|e| format!("{e:#}"))?;
+            start_client(&self.rt, &self.data_dir, account, audio, room).map_err(|e| format!("{e:#}"))?;
         let mut session_events =
             std::mem::replace(&mut client.session.events, tokio::sync::mpsc::unbounded_channel().1);
         let (tx, generation) = (self.events_tx.clone(), self.generation);
@@ -816,9 +821,11 @@ impl App {
         self.updates.as_ref().is_some_and(|u| u.ready.is_some()) && may_apply(self.state.in_room_with_others())
     }
 
-    /// The exe to start after closing, when an update was installed, and whether minimised.
-    fn installed_update(&self) -> Option<(PathBuf, bool)> {
-        self.updates.as_ref().filter(|u| u.installed).map(|u| (u.exe.clone(), u.restart_minimized))
+    /// The exe to start after closing, when an update was installed, whether minimised, and
+    /// what it should carry on with.
+    fn installed_update(&self) -> Option<(PathBuf, bool, Resume)> {
+        let u = self.updates.as_ref().filter(|u| u.installed)?;
+        Some((u.exe.clone(), u.restart_minimized, self.state.resume_state()))
     }
 
     /// Reads who is speaking; true when the view changed.
@@ -827,11 +834,12 @@ impl App {
         let lost = c.engine.playback_lost() && !self.playback_lost_shown;
         c.activity.speaking(&mut self.speaking);
         let me = c.activity.me_speaking();
+        let devices = self.state.on_devices(c.activity.mic(), c.activity.speakers());
         if lost {
             self.playback_lost_shown = true;
             self.local_notice = Some(PLAYBACK_LOST.to_owned());
         }
-        self.state.on_activity(&self.speaking, me) || lost
+        self.state.on_activity(&self.speaking, me) || devices || lost
     }
 
     /// Keeps the token for the next start in place of the password (and of the invite).

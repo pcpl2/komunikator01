@@ -49,6 +49,8 @@ pub struct SessionParams {
     pub identity: Arc<Identity>,
     /// TOFU store of peer devices, shared with whoever accepts or verifies keys.
     pub trust: Arc<Mutex<KnownDevices>>,
+    /// Where the first login lands; later ones return to the last confirmed room.
+    pub room: RoomChoice,
 }
 
 impl std::fmt::Debug for SessionParams {
@@ -197,6 +199,7 @@ pub fn spawn_session(rt: &tokio::runtime::Handle, params: SessionParams) -> Sess
     let (commands, cmd_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
     let session = random_session_id();
+    let room_choice = params.room;
     let task = Task {
         params,
         session,
@@ -208,7 +211,7 @@ pub fn spawn_session(rt: &tokio::runtime::Handle, params: SessionParams) -> Sess
         next_epoch: 0,
         chat_replay: ChatReplay::default(),
         seq: WireSeq::default(),
-        room_choice: RoomChoice::Default,
+        room_choice,
     };
     rt.spawn(task.run());
     SessionHandle { events, audio_out, audio_in, commands, stop }
@@ -852,6 +855,7 @@ mod tests {
             credentials: Credentials::Password(String::new()),
             identity: Arc::new(Identity::generate()),
             trust: Arc::new(Mutex::new(trust)),
+            room: RoomChoice::Default,
         };
         let (events_tx, events) = mpsc::unbounded_channel();
         let (audio_out, out_rx) = mpsc::channel(1);
