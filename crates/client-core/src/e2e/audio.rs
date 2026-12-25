@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::Hkdf;
 use protocol::audio::audio_aad;
@@ -97,7 +97,7 @@ impl AudioSealer {
         out.clear();
         out.extend_from_slice(opus);
         let aad = audio_aad(self.me, self.epoch, seq);
-        let tag = self.cipher.encrypt_in_place_detached(&nonce(seq), &aad, out).ok()?;
+        let tag = self.cipher.encrypt_inout_detached(&nonce(seq), &aad, out.as_mut_slice().into()).ok()?;
         out.extend_from_slice(&tag);
         self.last_seq = Some(seq);
         Some(self.epoch)
@@ -208,10 +208,11 @@ impl AudioOpener {
             return false;
         }
         let (body, tag) = ct.split_at(ct.len() - TAG_LEN);
+        let Ok(tag) = tag.try_into() else { return false };
         out.clear();
         out.extend_from_slice(body);
         let aad = audio_aad(self.sender, epoch, seq);
-        if slot.cipher.decrypt_in_place_detached(&nonce(seq), &aad, out, tag.into()).is_err() {
+        if slot.cipher.decrypt_inout_detached(&nonce(seq), &aad, out.as_mut_slice().into(), tag).is_err() {
             out.clear();
             return false;
         }
@@ -240,6 +241,15 @@ mod tests {
         let mut o = AudioOpener::new(S);
         o.add_key(k.clone());
         (AudioSealer::new(S, &k), o, k)
+    }
+
+    /// Made with the libraries of the first releases: every version must seal the same.
+    #[test]
+    fn sealed_bytes_are_frozen() {
+        let mut ct = Vec::new();
+        AudioSealer::new(7, &SenderKey::from_parts(3, [9; 32])).seal(5, b"opus", &mut ct).unwrap();
+        let hex: String = ct.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "eef8514422d20374eb96a97ddeaaa8c4b288b49a");
     }
 
     fn frame(k: &SenderKey, seq: u32) -> Vec<u8> {

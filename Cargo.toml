@@ -15,7 +15,7 @@ protocol = { path = "crates/protocol" }
 server = { path = "crates/server" }
 client-core = { path = "crates/client-core" }
 serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", features = ["alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = "2"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "fs"] }
@@ -23,25 +23,25 @@ quinn = "0.11"
 quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = "0.14"
-sha2 = "0.10"
-argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.11"
+argon2 = "0.6"
 clap = { version = "4", features = ["derive"] }
-toml = "0.9"
+toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opus = "0.4"
 nnnoiseless = { version = "0.5", default-features = false }
-sonora = "0.2"
+sonora = "0.3"
 tempfile = "3"
 bytes = "1"
 ring = "0.17"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 snow = "0.10"
-getrandom = "0.3"
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-curve25519-dalek = "4"
-rusqlite = { version = "0.37", features = ["bundled"] }
+getrandom = "0.4"
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+curve25519-dalek = "5"
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"

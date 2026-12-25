@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use protocol::{MemberId, RoomId};
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,7 @@ impl ChatSealer {
         ct.extend_from_slice(text.as_bytes());
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce(counter), &aad(room, me, self.epoch, counter), &mut ct)
+            .encrypt_inout_detached(&nonce(counter), &aad(room, me, self.epoch, counter), ct.as_mut_slice().into())
             .ok()?;
         ct.extend_from_slice(&tag);
         self.counter = counter.checked_add(1);
@@ -193,9 +193,10 @@ impl ChatOpener {
         }
         let mut pt = sealed.ct;
         let tag = pt.split_off(pt.len() - TAG_LEN);
+        let tag = tag.as_slice().try_into().map_err(|_| ChatError::Malformed)?;
         let aad = aad(room, sender, sealed.epoch, sealed.counter);
         slot.cipher
-            .decrypt_in_place_detached(&nonce(sealed.counter), &aad, &mut pt, tag.as_slice().into())
+            .decrypt_inout_detached(&nonce(sealed.counter), &aad, pt.as_mut_slice().into(), tag)
             .map_err(|_| ChatError::BadTag)?;
         replay.mark(slot.id, sealed.counter);
         let text = String::from_utf8(pt).map_err(|_| ChatError::NotUtf8)?;
@@ -229,6 +230,14 @@ mod tests {
     use chacha20poly1305::aead::{Aead, Payload};
 
     const S: MemberId = 7;
+
+    /// Made with the libraries of the first releases: every version must seal the same.
+    #[test]
+    fn sealed_bytes_are_frozen() {
+        let blob = ChatSealer::new(&SenderKey::from_parts(3, [9; 32])).seal(1, 7, "cześć").unwrap();
+        let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "03001730c717a0c990744949db8f5c655eb9f8eabab9bb980893");
+    }
 
     /// Seals arbitrary bytes the way a (hostile) sender could.
     fn seal_raw(k: &SenderKey, room: RoomId, sender: MemberId, counter: u32, pt: &[u8]) -> Vec<u8> {

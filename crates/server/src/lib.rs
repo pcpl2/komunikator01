@@ -156,10 +156,17 @@ async fn bind_endpoint(
     }
 }
 
+/// `ring` is deprecated upstream only for lacking post-quantum key exchange. Its replacement
+/// (aws-lc-rs) needs a C toolchain in every build, and the content is encrypted end to end anyway.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    ring::default_provider()
+}
+
 /// TLS 1.3 + ALPN + transport limits for the relay endpoint. The same port also serves the
 /// update channel, told apart by its own ALPN.
 pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::ServerConfig> {
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(

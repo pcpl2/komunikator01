@@ -12,6 +12,13 @@ use sha2::{Digest, Sha256};
 /// TLS server name; matches the SAN in the server's self-signed certificate.
 pub const SERVER_NAME: &str = "komunikator";
 
+/// `ring` is deprecated upstream only for lacking post-quantum key exchange. Its replacement
+/// (aws-lc-rs) needs a C toolchain in every build, and the content is encrypted end to end anyway.
+#[allow(deprecated)]
+fn crypto_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 pub fn client_config(fingerprint: [u8; 32]) -> anyhow::Result<quinn::ClientConfig> {
     client_config_with_alpn(fingerprint, protocol::ALPN)
 }
@@ -19,7 +26,7 @@ pub fn client_config(fingerprint: [u8; 32]) -> anyhow::Result<quinn::ClientConfi
 /// The same pinned configuration speaking another protocol on the server's port, such as the
 /// update channel (`protocol::update::UPDATE_ALPN`).
 pub fn client_config_with_alpn(fingerprint: [u8; 32], alpn: &[u8]) -> anyhow::Result<quinn::ClientConfig> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -51,7 +58,7 @@ pub(crate) struct PinnedVerifier {
 
 impl PinnedVerifier {
     pub(crate) fn new(fingerprint: [u8; 32]) -> Self {
-        Self { fingerprint, provider: ring::default_provider() }
+        Self { fingerprint, provider: crypto_provider() }
     }
 }
 

@@ -4,17 +4,16 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use argon2::password_hash::rand_core::{OsRng, RngCore};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 
 /// Argon2id with the crate's default parameters, PHC string format.
 pub fn hash_password(pw: &str) -> String {
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(pw.as_bytes(), &salt)
-        .expect("argon2 hashing with default params cannot fail")
-        .to_string()
+    let hash: PasswordHash = Argon2::default()
+        .hash_password(pw.as_bytes())
+        .expect("argon2 hashing with default params cannot fail");
+    hash.to_string()
 }
 
 pub fn verify_password(hash: &str, pw: &str) -> bool {
@@ -26,14 +25,14 @@ pub fn verify_password(hash: &str, pw: &str) -> bool {
 /// A session token from the OS random generator.
 pub fn random_token() -> [u8; 32] {
     let mut token = [0u8; 32];
-    OsRng.fill_bytes(&mut token);
+    getrandom::fill(&mut token).expect("system randomness unavailable");
     token
 }
 
 /// An invite code from the OS random generator.
 pub fn random_invite_code() -> [u8; 16] {
     let mut code = [0u8; 16];
-    OsRng.fill_bytes(&mut code);
+    getrandom::fill(&mut code).expect("system randomness unavailable");
     code
 }
 
@@ -101,6 +100,16 @@ mod tests {
         let h = hash_password("tajne");
         assert!(verify_password(&h, "tajne"));
         assert!(!verify_password(&h, "inne"));
+    }
+
+    /// Hashes in the servers' databases were made by argon2 0.5; they must keep working.
+    #[test]
+    fn hashes_of_earlier_versions_still_verify() {
+        let old = "$argon2id$v=19$m=19456,t=2,p=1$ksA0lDYtBITC5ZD5O7TMpQ$k5vBZuwQROlYT54JlQwrm+45xhaxB14Chc5LjvsvV8E";
+        assert!(verify_password(old, "zażółć gęślą"));
+        assert!(!verify_password(old, "zażółć gęśla"));
+        // And back: a server put back to an earlier version reads the same format.
+        assert!(hash_password("x").starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
     }
 
     #[test]

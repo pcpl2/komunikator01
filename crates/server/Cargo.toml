@@ -16,11 +16,12 @@ serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 argon2.workspace = true
-password-hash = { version = "0.5", features = ["getrandom"] }
+password-hash = { version = "0.6", features = ["getrandom", "phc"] }
 anyhow.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+getrandom.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 bytes.workspace = true

@@ -1,5 +1,5 @@
 //! Global hotkeys via RegisterHotKey only (never hooks).
-use windows::core::HRESULT;
+use windows::core::WIN32_ERROR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
@@ -171,7 +171,7 @@ pub fn describe(e: &HotkeyError) -> &'static str {
 pub fn register(hwnd: HWND, id: i32, h: &Hotkey) -> Result<(), HotkeyError> {
     let mods = HOT_KEY_MODIFIERS(h.mods) | MOD_NOREPEAT;
     unsafe { RegisterHotKey(Some(hwnd), id, mods, u32::from(h.vk)) }.map_err(|e| {
-        if e.code() == HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED) {
+        if e.code() == WIN32_ERROR(ERROR_HOTKEY_ALREADY_REGISTERED).to_hresult() {
             HotkeyError::Taken
         } else {
             HotkeyError::Invalid
