@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
 
 pub use config::{ServerConfig, UserEntry};
@@ -126,8 +126,8 @@ async fn bind_endpoint(
     reset_key: &[u8; 32],
     addr: SocketAddr,
 ) -> anyhow::Result<quinn::Endpoint> {
-    let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(::ring::hmac::Key::new(
-        ::ring::hmac::HMAC_SHA256,
+    let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(::aws_lc_rs::hmac::Key::new(
+        ::aws_lc_rs::hmac::HMAC_SHA256,
         reset_key,
     )));
     // Connection IDs carry a keyed hash; with a random key a restarted server would drop
@@ -156,11 +156,9 @@ async fn bind_endpoint(
     }
 }
 
-/// `ring` is deprecated upstream only for lacking post-quantum key exchange. Its replacement
-/// (aws-lc-rs) needs a C toolchain in every build, and the content is encrypted end to end anyway.
-#[allow(deprecated)]
+/// Prefers the post-quantum hybrid key exchange; plain X25519 remains for older programs.
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    ring::default_provider()
+    aws_lc_rs::default_provider()
 }
 
 /// TLS 1.3 + ALPN + transport limits for the relay endpoint. The same port also serves the
@@ -188,4 +186,16 @@ pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::Serv
     transport.receive_window(RECEIVE_WINDOW.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_exchange_prefers_the_post_quantum_hybrid() {
+        let groups: Vec<_> = crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768);
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "for programs from before the switch");
+    }
 }

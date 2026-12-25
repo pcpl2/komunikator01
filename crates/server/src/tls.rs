@@ -48,8 +48,7 @@ pub fn load_or_create_reset_key(dir: &Path) -> anyhow::Result<[u8; 32]> {
         }
     }
     let mut key = [0u8; 32];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
-        .map_err(|_| anyhow::anyhow!("system RNG failed"))?;
+    getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("system RNG failed: {e}"))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     write_secret(&path, &key).with_context(|| format!("writing {}", path.display()))?;
     Ok(key)

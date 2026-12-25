@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{aws_lc_rs, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
@@ -12,11 +12,9 @@ use sha2::{Digest, Sha256};
 /// TLS server name; matches the SAN in the server's self-signed certificate.
 pub const SERVER_NAME: &str = "komunikator";
 
-/// `ring` is deprecated upstream only for lacking post-quantum key exchange. Its replacement
-/// (aws-lc-rs) needs a C toolchain in every build, and the content is encrypted end to end anyway.
-#[allow(deprecated)]
+/// Prefers the post-quantum hybrid key exchange; plain X25519 remains for older programs.
 fn crypto_provider() -> CryptoProvider {
-    ring::default_provider()
+    aws_lc_rs::default_provider()
 }
 
 pub fn client_config(fingerprint: [u8; 32]) -> anyhow::Result<quinn::ClientConfig> {
@@ -126,5 +124,12 @@ mod tests {
     #[test]
     fn client_config_builds() {
         assert!(client_config([0; 32]).is_ok());
+    }
+
+    #[test]
+    fn key_exchange_prefers_the_post_quantum_hybrid() {
+        let groups: Vec<_> = crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768);
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "for programs from before the switch");
     }
 }

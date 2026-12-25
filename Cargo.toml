@@ -19,10 +19,10 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = "2"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "fs"] }
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.11"
 argon2 = "0.6"
 clap = { version = "4", features = ["derive"] }
@@ -34,7 +34,7 @@ nnnoiseless = { version = "0.5", default-features = false }
 sonora = "0.3"
 tempfile = "3"
 bytes = "1"
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 ed25519-dalek = "3"
 snow = "0.10"
 getrandom = "0.4"
