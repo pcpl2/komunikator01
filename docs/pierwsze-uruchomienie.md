@@ -141,7 +141,7 @@ Później przydadzą się polecenia (każde z `docker exec komunikator komunikat
    - Jeśli się zgadzają, wpisz pierwszą grupę cyfr. Osoba dostaje znaczek `[zweryfikowany ✓]`.
    - Gdy kiedyś pojawi się `[ZMIENIONY KLUCZ]` albo `[NOWE URZĄDZENIE]`, zweryfikujcie się ponownie, zanim zaczniecie rozmawiać o czymś prywatnym.
 
-Krzyżyk chowa okno do zasobnika, ale program działa dalej. Kliknięcie ikony lewym przyciskiem wycisza mikrofon. Kolor ikony oznacza:
+Krzyżyk pyta, czy zakończyć program, czy schować go do zasobnika (wtedy działa dalej). Możesz zapamiętać wybór, a zmienisz go w Ustawieniach. Kliknięcie ikony lewym przyciskiem wycisza mikrofon. Kolor ikony oznacza:
 - zielony: połączono;
 - czerwony: mikrofon wyciszony;
 - szary: brak połączenia.

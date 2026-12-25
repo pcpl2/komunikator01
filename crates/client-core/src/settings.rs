@@ -19,6 +19,18 @@ impl Default for Sounds {
     }
 }
 
+/// What the window's close button does.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseButton {
+    /// Asks each time, until told to remember the answer.
+    #[default]
+    Ask,
+    /// Hides the window; the program goes on in the tray.
+    Tray,
+    Exit,
+}
+
 /// The program's colours.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +74,7 @@ pub struct Settings {
     pub run_as_admin: bool,
     pub always_on_top: bool,
     pub theme: Theme,
+    pub close_button: CloseButton,
     pub window: Option<WindowRect>,
     pub volumes: VolumeBook,
 }
@@ -85,6 +98,7 @@ impl Default for Settings {
             run_as_admin: false,
             always_on_top: false,
             theme: Theme::Auto,
+            close_button: CloseButton::Ask,
             window: None,
             volumes: VolumeBook::default(),
         }
@@ -218,6 +232,7 @@ mod tests {
             run_as_admin: true,
             always_on_top: true,
             theme: Theme::Dark,
+            close_button: CloseButton::Exit,
             window: Some(WindowRect { x: -1200, y: 30, w: 800, h: 600 }),
             volumes,
         };

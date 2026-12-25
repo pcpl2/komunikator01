@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use client_core::app::trust_label;
 use client_core::e2e::Trust;
-use client_core::settings::{Settings, Sounds, Theme};
+use client_core::settings::{CloseButton, Settings, Sounds, Theme};
 use protocol::invite::{decode_invite, Invite};
 use protocol::{normalize_username, MIN_PASSWORD_CHARS};
 use windows::core::{w, PCWSTR};
@@ -283,6 +283,7 @@ pub struct SettingsInput {
     pub autostart: bool,
     pub run_as_admin: bool,
     pub theme: Theme,
+    pub close_button: CloseButton,
 }
 
 impl SettingsInput {
@@ -300,6 +301,7 @@ impl SettingsInput {
             autostart: s.autostart,
             run_as_admin: s.run_as_admin,
             theme: s.theme,
+            close_button: s.close_button,
         }
     }
 
@@ -316,6 +318,7 @@ impl SettingsInput {
         s.autostart = self.autostart;
         s.run_as_admin = self.run_as_admin;
         s.theme = self.theme;
+        s.close_button = self.close_button;
     }
 }
 
@@ -928,6 +931,35 @@ pub fn new_room_dialog(owner: HWND) -> Option<String> {
     }
 }
 
+// --- Closing the window --------------------------------------------------------------------
+
+const ID_TRAY: u16 = 601;
+const ID_REMEMBER: u16 = 602;
+
+/// The close button was pressed: exit or go on in the tray? With the answer, whether to
+/// remember it; `None` means the window stays as it is.
+pub fn close_dialog(owner: HWND) -> Option<(CloseButton, bool)> {
+    let d = Dialog::new(Some(owner), "Zamykanie Komunikatora")?;
+    let (m, w) = (12, 440);
+    let fw = w - 2 * m;
+    d.label("Zakończyć program czy schować go do zasobnika (ikona obok zegara)?", m, m, fw, 16);
+    d.label("Schowany działa dalej: jesteś w rozmowie i dostajesz wiadomości.", m, m + 20, fw, 16);
+    let remember = d.checkbox(ID_REMEMBER, "Zapamiętaj wybór (zmienisz go w Ustawieniach)", false, m, m + 46, fw);
+    let y = m + 80;
+    let exit = d.button(ID_OK, "Zakończ", true, w - m - 88 - 8 - 150 - 8 - 100, y, 100);
+    d.button(ID_TRAY, "Schowaj do zasobnika", false, w - m - 88 - 8 - 150, y, 150);
+    d.button(ID_CANCEL, "Anuluj", false, w - m - 88, y, 88);
+    d.show(w, y + 26 + m, exit);
+    loop {
+        match d.next() {
+            Ev::Command { id: ID_OK, .. } => return Some((CloseButton::Exit, checked(remember))),
+            Ev::Command { id: ID_TRAY, .. } => return Some((CloseButton::Tray, checked(remember))),
+            Ev::Command { id: ID_CANCEL, .. } | Ev::Cancel => return None,
+            _ => {}
+        }
+    }
+}
+
 // --- Safety code -------------------------------------------------------------------------
 
 const ID_ACCEPT: u16 = 401;
@@ -996,6 +1028,14 @@ const ID_DENOISE: u16 = 515;
 const ID_CONTINUOUS: u16 = 516;
 const ID_ECHO: u16 = 517;
 const ID_THEME: u16 = 518;
+const ID_CLOSE_BUTTON: u16 = 519;
+
+/// What the window's close button does, in the order shown.
+const CLOSE_BUTTONS: [(CloseButton, &str); 3] = [
+    (CloseButton::Ask, "Pyta, co zrobić"),
+    (CloseButton::Tray, "Chowa okno do zasobnika"),
+    (CloseButton::Exit, "Kończy program"),
+];
 
 /// The theme choices, in the order shown.
 const THEMES: [(Theme, &str); 3] =
@@ -1087,6 +1127,10 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
     let themes = THEMES.map(|(_, label)| label.to_owned());
     let theme_now = THEMES.iter().position(|(t, _)| *t == current.theme).unwrap_or(0);
     let theme = choice(ID_THEME, "Motyw", &themes, theme_now, y);
+    y += 32;
+    let closes = CLOSE_BUTTONS.map(|(_, label)| label.to_owned());
+    let close_now = CLOSE_BUTTONS.iter().position(|(c, _)| *c == current.close_button).unwrap_or(0);
+    let close_button = choice(ID_CLOSE_BUTTON, "Krzyżyk okna", &closes, close_now, y);
     y += 38;
     d.button(ID_ACCOUNT, "Konto…", false, m, y, 88);
     d.button(ID_OK, "OK", true, w - m - 2 * 88 - 8, y, 88);
@@ -1145,6 +1189,9 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
                     autostart: checked(autostart),
                     run_as_admin: checked(admin),
                     theme: index(theme).and_then(|i| THEMES.get(i)).map_or(current.theme, |t| t.0),
+                    close_button: index(close_button)
+                        .and_then(|i| CLOSE_BUTTONS.get(i))
+                        .map_or(current.close_button, |c| c.0),
                 });
             }
             _ => {}
@@ -1569,6 +1616,36 @@ mod tests {
     }
 
     #[test]
+    fn closing_asks_whether_to_exit_or_stay_in_the_tray() {
+        if std::env::var_os("KOMUNIKATOR_DIALOG_SHOT").is_some() {
+            theme::refresh();
+        }
+        let ask = |button: u16, remember: bool| {
+            let owner = scripted::owner();
+            let answer = scripted::run(
+                move |d, step| {
+                    if step == 1 {
+                        if let Some(path) = std::env::var_os("KOMUNIKATOR_DIALOG_SHOT") {
+                            super::super::shot::save_bmp(d, std::path::Path::new(&path)).unwrap();
+                        }
+                        let on = WPARAM(usize::from(remember));
+                        unsafe { SendMessageW(scripted::item(d, ID_REMEMBER), BM_SETCHECK, Some(on), None) };
+                        scripted::press(d, button);
+                    }
+                },
+                || close_dialog(owner),
+            );
+            unsafe {
+                let _ = DestroyWindow(owner);
+            }
+            answer
+        };
+        assert_eq!(ask(ID_OK, false), Some((CloseButton::Exit, false)));
+        assert_eq!(ask(ID_TRAY, true), Some((CloseButton::Tray, true)));
+        assert_eq!(ask(ID_CANCEL, true), None);
+    }
+
+    #[test]
     fn registration_debug_hides_secrets() {
         let r = Registration {
             invite: Invite { server: "serwer.pl:7700".into(), fingerprint: [1; 32], code: [0xCD; 16] },
@@ -1613,6 +1690,9 @@ mod tests {
                         if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(d), ID_THEME.into()) {
                             SendMessageW(c, CB_SETCURSEL, Some(WPARAM(2)), None);
                         }
+                        if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(d), ID_CLOSE_BUTTON.into()) {
+                            SendMessageW(c, CB_SETCURSEL, Some(WPARAM(2)), None);
+                        }
                         SendMessageW(scripted::item(d, ID_SENSITIVITY), TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(80)));
                         SendMessageW(scripted::item(d, ID_SOUND_CHAT), BM_SETCHECK, Some(WPARAM(0)), None);
                         SendMessageW(scripted::item(d, ID_DENOISE), BM_SETCHECK, Some(WPARAM(0)), None);
@@ -1649,6 +1729,8 @@ mod tests {
         want.echo_cancellation = false;
         assert_eq!(current.theme, Theme::Auto, "follows Windows by default");
         want.theme = Theme::Dark;
+        assert_eq!(current.close_button, CloseButton::Ask);
+        want.close_button = CloseButton::Exit;
         assert_eq!(result, Some(want));
         assert!(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) }.as_bool());
         unsafe {

@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use client_core::app::{Action, MemberView};
-use client_core::settings::WindowRect;
+use client_core::settings::{CloseButton, WindowRect};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, ScreenToClient, COLOR_BTNFACE, HBRUSH, HDC, HFONT};
@@ -373,7 +373,7 @@ impl Window {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                self.hide();
+                self.close_button();
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
@@ -744,6 +744,40 @@ impl Window {
         if !iconic {
             unsafe { SetTimer(Some(hwnd), TIMER_ACTIVITY, 100, None) };
             self.act(Action::WindowShown);
+        }
+    }
+
+    /// The close button (or Alt+F4), as the settings say or after asking.
+    fn close_button(&self) {
+        let hwnd = self.hwnd();
+        // Already in the tray, or a dialog is open over the window.
+        if !unsafe { IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() } {
+            return;
+        }
+        let Ok(inner) = self.inner.try_borrow() else { return };
+        let mut choice = inner.app.settings().close_button;
+        drop(inner);
+        if choice == CloseButton::Ask {
+            let answer = dialogs::close_dialog(hwnd);
+            if let Some((c, remember)) = answer {
+                choice = c;
+                if remember {
+                    self.with_app(|app| {
+                        app.settings_mut().close_button = c;
+                        app.save_settings();
+                    });
+                }
+            }
+        }
+        match choice {
+            CloseButton::Exit => unsafe { PostQuitMessage(0) },
+            CloseButton::Tray => self.hide(),
+            CloseButton::Ask => {}
+        }
+        if choice != CloseButton::Exit {
+            // What waited for the question to be answered, as after the settings dialog.
+            self.install_update();
+            self.login_prompt();
         }
     }
 
