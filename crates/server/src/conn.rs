@@ -14,7 +14,7 @@ use protocol::{
 };
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use serde::de::DeserializeOwned;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::timeout;
 
 use crate::auth::{hash_password, random_token, verify_password, LoginLimiter};
@@ -66,7 +66,7 @@ pub(crate) struct Shared {
     pub(crate) limiter: Mutex<LoginLimiter>,
     /// Checked for unknown users so timing does not reveal which accounts exist.
     pub(crate) dummy_hash: String,
-    pub(crate) verify_slots: tokio::sync::Semaphore,
+    pub(crate) verify_slots: Arc<Semaphore>,
     /// Account key (lowercase name) → client runs that were replaced by a login elsewhere.
     /// They may not come back, or a client that missed its notice would kick out the newer one.
     pub(crate) retired: Mutex<HashMap<String, VecDeque<u64>>>,
@@ -286,7 +286,7 @@ async fn password_login(
     };
     // Unknown users are checked against a dummy hash so timing does not reveal account names.
     let hash = account.as_ref().map_or_else(|| shared.dummy_hash.clone(), |a| a.hash.clone());
-    if argon2(shared, move || verify_password(&hash, &password)).await != Some(true) {
+    if argon2(&shared.verify_slots, move || verify_password(&hash, &password)).await != Some(true) {
         return Err(RejectReason::BadCredentials);
     }
     match account {
@@ -328,7 +328,7 @@ async fn register(
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(RejectReason::PasswordTooShort);
     }
-    let Some(hash) = argon2(shared, move || hash_password(&password)).await else {
+    let Some(hash) = argon2(&shared.verify_slots, move || hash_password(&password)).await else {
         return Err(store_failed("password hashing", None));
     };
     match with_store(shared, move |s| s.register(&invite, &name, &hash, unix_now())).await {
@@ -379,11 +379,16 @@ async fn with_store<R: Send + 'static>(
 
 /// Each Argon2 run takes ~19 MiB; bound how many run at once.
 async fn argon2<R: Send + 'static>(
-    shared: &Shared,
+    slots: &Arc<Semaphore>,
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Option<R> {
-    let _permit = shared.verify_slots.acquire().await.ok()?;
-    tokio::task::spawn_blocking(f).await.ok()
+    let permit = slots.clone().acquire_owned().await.ok()?;
+    // The permit goes with the work, which runs on when the caller is cancelled.
+    let work = move || {
+        let _permit = permit;
+        f()
+    };
+    tokio::task::spawn_blocking(work).await.ok()
 }
 
 /// Picks up what the admin changed from the shell: blocked accounts are disconnected and
@@ -746,6 +751,18 @@ mod tests {
         assert_eq!((0..21).filter(|_| b.try_take(t0)).count(), 20);
         let t1 = t0 + Duration::from_millis(100);
         assert_eq!((0..20).filter(|_| b.try_take(t1)).count(), 10);
+    }
+
+    /// The login deadline may cancel the wait, but not the hashing itself.
+    #[tokio::test]
+    async fn a_cancelled_password_check_keeps_its_slot_until_it_ends() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (finish, blocked) = std::sync::mpsc::channel::<()>();
+        let check = argon2(&slots, move || blocked.recv());
+        assert!(timeout(Duration::from_millis(100), check).await.is_err());
+        assert_eq!(slots.available_permits(), 0, "another check could run beside it");
+        finish.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(5), slots.acquire()).await.is_ok());
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         store: Mutex::new(store),
         limiter: Mutex::new(auth::LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW)),
         dummy_hash,
-        verify_slots: tokio::sync::Semaphore::new(CONCURRENT_PASSWORD_CHECKS),
+        verify_slots: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_PASSWORD_CHECKS)),
         retired: Mutex::new(Default::default()),
         pending: slots::Slots::new(PENDING_PER_IP, PENDING_TOTAL),
         updates: Arc::new(updates::Host::new(&config.data_dir)),
