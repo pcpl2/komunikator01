@@ -501,3 +501,36 @@ async fn connections_that_never_log_in_are_limited_per_address() {
     let (_ola, ..) = Client::login(&srv, "ola").await;
     assert!(matches!(ala.next_msg().await, Some(ServerMsg::MemberJoined(m)) if m.name == "ola"));
 }
+
+#[tokio::test]
+async fn a_client_that_refuses_to_read_its_rejection_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(&dir).await;
+    let mut config = client_core::net::client_config(srv.fingerprint()).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    // Not one byte of the answer fits; the pings keep the connection from going idle.
+    transport.stream_receive_window(VarInt::from_u32(0));
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    config.transport_config(std::sync::Arc::new(transport));
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    let conn = endpoint.connect(srv.local_addr(), client_core::net::SERVER_NAME).unwrap().await.unwrap();
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let mut c = Client { conn, send, recv, dec: FrameDecoder::new(), _endpoint: endpoint };
+    c.hello("ala", pw("zle"), PROTOCOL_VERSION).await;
+    assert!(timeout(Duration::from_secs(6), c.conn.closed()).await.is_ok(), "still holds its place");
+}
+
+/// Each step within its own limit must not add up to holding a place for longer.
+#[tokio::test]
+async fn logging_in_has_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(&dir).await;
+    let mut c = Client::connect(srv.local_addr(), srv.fingerprint()).await;
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    c.send.write_all(&[1]).await.unwrap();
+    timeout(Duration::from_secs(20), c.conn.closed()).await.expect("never dropped");
+    let held = started.elapsed();
+    assert!(held < Duration::from_millis(16_500), "held a place for {held:?}");
+}

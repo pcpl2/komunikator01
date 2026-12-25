@@ -19,7 +19,7 @@ use tokio::time::timeout;
 
 use crate::auth::{hash_password, random_token, verify_password, LoginLimiter};
 use crate::room::Registry;
-use crate::slots::{Slot, Slots};
+use crate::slots::Slots;
 use crate::store::{Account, RegisterError, Store, StoreError};
 use crate::unix_now;
 
@@ -29,6 +29,9 @@ pub const CLOSE_REPLACED: u32 = 1;
 pub const CLOSE_PROTOCOL: u32 = 2;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// From the first packet to the end of the login or its rejection. A client gives up after
+/// 5 s of connecting and 10 s of logging in.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(15);
 /// How often the store is checked for accounts and rooms the admin changed from the shell.
 const STORE_POLL: Duration = Duration::from_secs(5);
 /// How long to wait for the peer to read a final message before closing.
@@ -118,24 +121,47 @@ pub(crate) async fn handle(incoming: quinn::Incoming, shared: Arc<Shared>) {
         incoming.refuse();
         return;
     };
-    let Ok(conn) = incoming.await else { return };
-    if negotiated_alpn(&conn).as_deref() == Some(protocol::update::UPDATE_ALPN) {
-        // Update connections have their own limit.
-        drop(pending);
-        crate::updates::serve(conn, shared.updates.clone()).await;
-        return;
+    // One deadline for everything done while holding the place: a peer that keeps sending
+    // packets never goes idle, so without it a stalled handshake would last forever.
+    let entered = timeout(LOGIN_DEADLINE, enter(incoming, &shared)).await;
+    drop(pending);
+    match entered {
+        Ok(Ok(Some(Entered::Member(session)))) => serve(*session, shared).await,
+        // Update connections have their own limit and deadlines.
+        Ok(Ok(Some(Entered::Updates(conn)))) => crate::updates::serve(conn, shared.updates.clone()).await,
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::debug!("connection ended: {e:#}"),
+        Err(_) => tracing::debug!(%ip, "connection dropped: no login in time"),
     }
-    if let Err(e) = serve(conn, shared, pending).await {
-        tracing::debug!("connection ended: {e:#}");
-    }
+}
+
+enum Entered {
+    Member(Box<Session>),
+    Updates(Connection),
+}
+
+/// A logged-in connection.
+struct Session {
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    dec: FrameDecoder,
+    ctrl_rx: mpsc::UnboundedReceiver<ServerMsg>,
+    id: MemberId,
+    username: String,
 }
 
 fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
     conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.protocol
 }
 
-/// `pending` is held until the login succeeds.
-async fn serve(conn: Connection, shared: Arc<Shared>, pending: Slot) -> anyhow::Result<()> {
+/// The handshake and the login; `None` when the client was turned away. May be cancelled at
+/// any await: `log_in`, which makes the member visible, is the last step.
+async fn enter(incoming: quinn::Incoming, shared: &Arc<Shared>) -> anyhow::Result<Option<Entered>> {
+    let conn = incoming.await?;
+    if negotiated_alpn(&conn).as_deref() == Some(protocol::update::UPDATE_ALPN) {
+        return Ok(Some(Entered::Updates(conn)));
+    }
     let (send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
     let mut dec = FrameDecoder::new();
     let hello = match timeout(HELLO_TIMEOUT, read_msg::<ClientMsg>(&mut recv, &mut dec)).await {
@@ -149,47 +175,51 @@ async fn serve(conn: Connection, shared: Arc<Shared>, pending: Slot) -> anyhow::
                 }
                 _ => conn.close(VarInt::from_u32(CLOSE_PROTOCOL), b"protocol violation"),
             }
-            return Ok(());
+            return Ok(None);
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let ClientMsg::Hello { version, username: claimed, auth, session, room } = hello else {
         conn.close(VarInt::from_u32(CLOSE_PROTOCOL), b"protocol violation");
-        return Ok(());
+        return Ok(None);
     };
 
     let ip = conn.remote_address().ip();
     let kind = auth_kind(&auth);
     // Before the credentials are checked, so a returning replaced run does not spend its token
     // (the user's next start needs it).
-    if is_retired(&shared, &claimed, session) {
+    if is_retired(shared, &claimed, session) {
         tracing::info!(%ip, user = ?logged_name(&claimed), "replaced client tried to come back");
         send_and_close(send, &conn, ServerMsg::SessionReplaced, CLOSE_REPLACED).await;
-        return Ok(());
+        return Ok(None);
     }
-    let username = match check_login(&shared, ip, version, &claimed, auth).await {
+    let username = match check_login(shared, ip, version, &claimed, auth).await {
         Ok(name) => name,
         Err(reason) => {
             tracing::info!(%ip, user = ?logged_name(&claimed), kind, ?reason, "login rejected");
             send_and_close(send, &conn, ServerMsg::Rejected { reason }, 0).await;
-            return Ok(());
+            return Ok(None);
         }
     };
-    let Some(token) = issue_token(&shared, &username).await else {
+    let Some(token) = issue_token(shared, &username).await else {
         send_and_close(send, &conn, ServerMsg::Rejected { reason: RejectReason::RateLimited }, 0).await;
-        return Ok(());
+        return Ok(None);
     };
     shared.limiter.lock().unwrap().forgive(ip);
 
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     let peer = Peer { conn: conn.clone(), ctrl: ctrl_tx, session, announce: None };
-    let Some(id) = log_in(&shared, &username, peer, room, token) else {
+    let Some(id) = log_in(shared, &username, peer, room, token) else {
         tracing::info!(%ip, user = %username, "replaced client tried to come back");
         send_and_close(send, &conn, ServerMsg::SessionReplaced, CLOSE_REPLACED).await;
-        return Ok(());
+        return Ok(None);
     };
-    drop(pending);
     tracing::info!(%ip, user = %username, kind, id, "joined");
+    Ok(Some(Entered::Member(Box::new(Session { conn, send, recv, dec, ctrl_rx, id, username }))))
+}
+
+async fn serve(session: Session, shared: Arc<Shared>) {
+    let Session { conn, send, mut recv, mut dec, ctrl_rx, id, username } = session;
     let writer = tokio::spawn(write_ctrl(send, ctrl_rx, conn.clone()));
 
     let end = tokio::select! {
@@ -202,7 +232,6 @@ async fn serve(conn: Connection, shared: Arc<Shared>, pending: Slot) -> anyhow::
     writer.abort();
     log_out(&shared, id);
     tracing::info!(user = %username, id, "left");
-    Ok(())
 }
 
 /// A name from the network, as logged: escaped by `?` at the call site and cut short.
@@ -535,9 +564,13 @@ async fn write_ctrl(mut send: SendStream, mut rx: mpsc::UnboundedReceiver<Server
 
 /// Sends a final message, gives the peer a moment to read it, then closes.
 async fn send_and_close(mut send: SendStream, conn: &Connection, msg: ServerMsg, code: u32) {
-    if send.write_all(&encode_frame(&msg)).await.is_ok() && send.finish().is_ok() {
-        let _ = timeout(LINGER, send.stopped()).await;
-    }
+    // The write too: a peer that grants no stream window would block it forever.
+    let _ = timeout(LINGER, async {
+        if send.write_all(&encode_frame(&msg)).await.is_ok() && send.finish().is_ok() {
+            let _ = send.stopped().await;
+        }
+    })
+    .await;
     conn.close(VarInt::from_u32(code), b"");
 }
 
