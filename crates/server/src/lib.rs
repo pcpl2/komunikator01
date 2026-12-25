@@ -5,6 +5,7 @@ pub mod auth;
 pub mod config;
 pub mod conn;
 pub mod room;
+mod slots;
 pub mod store;
 pub mod tls;
 mod updates;
@@ -23,6 +24,13 @@ const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const BIND_RETRIES: u32 = 30;
 const CONCURRENT_PASSWORD_CHECKS: usize = 4;
+/// Connections that have not logged in yet, per address and in total. Friends behind one
+/// router reconnect together after a restart, so an address gets more than a few.
+const PENDING_PER_IP: usize = 32;
+const PENDING_TOTAL: usize = 256;
+/// Unread bytes one client may make the server keep: more than the longest frame.
+const RECEIVE_WINDOW: u32 = 128 * 1024;
+const _: () = assert!(RECEIVE_WINDOW as usize > protocol::MAX_FRAME);
 const BIND_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub struct RunningServer {
@@ -95,6 +103,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         dummy_hash,
         verify_slots: tokio::sync::Semaphore::new(CONCURRENT_PASSWORD_CHECKS),
         retired: Mutex::new(Default::default()),
+        pending: slots::Slots::new(PENDING_PER_IP, PENDING_TOTAL),
         updates: Arc::new(updates::Host::new(&config.data_dir)),
     });
     let watcher = tokio::spawn(conn::watch_store(shared.clone()));
@@ -164,6 +173,12 @@ pub fn quic_config(identity: &tls::ServerIdentity) -> anyhow::Result<quinn::Serv
     transport.keep_alive_interval(Some(Duration::from_millis(protocol::KEEP_ALIVE_MS)));
     transport.max_idle_timeout(Some(Duration::from_millis(protocol::IDLE_TIMEOUT_MS).try_into()?));
     transport.datagram_receive_buffer_size(Some(64 * 1024));
+    // Anyone can connect, and quinn keeps whatever arrives on streams nobody reads (by default
+    // up to 250 MB per connection). Both channels use exactly one stream, opened by the client.
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.stream_receive_window(RECEIVE_WINDOW.into());
+    transport.receive_window(RECEIVE_WINDOW.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

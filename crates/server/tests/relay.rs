@@ -461,3 +461,43 @@ async fn replaced_session_cannot_relay() {
     first.send_msg(&ClientMsg::Announce { blob: b"stare".to_vec() }).await;
     assert!(ola.quiet(Duration::from_millis(300)).await);
 }
+
+/// Whatever is sent on a stream the server never reads stays in its memory.
+#[tokio::test]
+async fn a_client_gets_one_stream_and_a_small_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(&dir).await;
+    let mut c = Client::connect(srv.local_addr(), srv.fingerprint()).await;
+    let wait = Duration::from_millis(300);
+    assert!(timeout(wait, c.conn.open_uni()).await.is_err(), "a one-way stream was allowed");
+    assert!(timeout(wait, c.conn.open_bi()).await.is_err(), "a second stream was allowed");
+    // The only stream still works.
+    c.hello("ala", pw("x"), PROTOCOL_VERSION).await;
+    assert!(matches!(c.next_msg().await, Some(ServerMsg::Welcome { .. })));
+}
+
+#[tokio::test]
+async fn connections_that_never_log_in_are_limited_per_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_server(&dir).await;
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client_core::net::client_config(srv.fingerprint()).unwrap());
+    let connect = || async {
+        let c = endpoint.connect(srv.local_addr(), client_core::net::SERVER_NAME).unwrap();
+        timeout(Duration::from_secs(5), c).await.expect("no answer")
+    };
+    // Someone already in the call does not count.
+    let (mut ala, ..) = Client::login(&srv, "ala").await;
+    let mut held = Vec::new();
+    while let Ok(c) = connect().await {
+        held.push(c);
+        assert!(held.len() <= 32, "no limit");
+    }
+    assert_eq!(held.len(), 32);
+    assert!(ala.conn.close_reason().is_none());
+    // A place is free again once one of them goes.
+    held.pop().unwrap().close(VarInt::from_u32(0), b"");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_ola, ..) = Client::login(&srv, "ola").await;
+    assert!(matches!(ala.next_msg().await, Some(ServerMsg::MemberJoined(m)) if m.name == "ola"));
+}

@@ -2,10 +2,8 @@
 //! manifest and the one file it names. No login, and nothing is verified here: the server has no
 //! release key, so clients trust only what checks out against theirs.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::update::{plain_file_name, unverified_file_name, MAX_MANIFEST, MAX_RELEASE_SIZE};
@@ -14,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
 use crate::conn::CLOSE_PROTOCOL;
+use crate::slots::Slots;
 
 const REQ_MANIFEST: u8 = 1;
 const REQ_FILE: u8 = 2;
@@ -33,48 +32,12 @@ const CLOSE_BUSY: u32 = 3;
 /// Where releases live (`data_dir/updates`) and who is downloading them.
 pub(crate) struct Host {
     dir: PathBuf,
-    slots: Mutex<Counts>,
-}
-
-#[derive(Default)]
-struct Counts {
-    per_ip: HashMap<IpAddr, usize>,
-    total: usize,
-}
-
-/// One update connection's place in the limits; given back on drop.
-struct Slot {
-    host: Arc<Host>,
-    ip: IpAddr,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut c = self.host.slots.lock().unwrap();
-        c.total -= 1;
-        if let Some(n) = c.per_ip.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                c.per_ip.remove(&self.ip);
-            }
-        }
-    }
+    slots: Arc<Slots>,
 }
 
 impl Host {
     pub(crate) fn new(data_dir: &std::path::Path) -> Host {
-        Host { dir: data_dir.join("updates"), slots: Mutex::default() }
-    }
-
-    fn take_slot(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
-        let mut c = self.slots.lock().unwrap();
-        let n = c.per_ip.get(&ip).copied().unwrap_or(0);
-        if n >= PER_IP || c.total >= TOTAL {
-            return None;
-        }
-        c.per_ip.insert(ip, n + 1);
-        c.total += 1;
-        Some(Slot { host: self.clone(), ip })
+        Host { dir: data_dir.join("updates"), slots: Slots::new(PER_IP, TOTAL) }
     }
 
     async fn manifest(&self) -> Option<Vec<u8>> {
@@ -111,7 +74,7 @@ fn parse(req: &[u8]) -> Option<Request> {
 
 pub(crate) async fn serve(conn: Connection, host: Arc<Host>) {
     let ip = conn.remote_address().ip();
-    let Some(_slot) = host.take_slot(ip) else {
+    let Some(_slot) = host.slots.take(ip) else {
         tracing::info!(%ip, "update connection refused: too many");
         conn.close(VarInt::from_u32(CLOSE_BUSY), b"busy");
         return;
@@ -195,22 +158,6 @@ async fn send_file(send: &mut SendStream, host: &Host, name: &[u8]) -> Result<u6
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slots_are_limited_per_ip_and_in_total() {
-        let host = Arc::new(Host::new(std::path::Path::new("unused")));
-        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
-        let mine: Vec<_> = (0..PER_IP).map(|_| host.take_slot(ip(1)).unwrap()).collect();
-        assert!(host.take_slot(ip(1)).is_none());
-        drop(mine);
-        assert!(host.take_slot(ip(1)).is_some());
-        let all: Vec<_> = (0..TOTAL).map(|i| host.take_slot(ip(2 + (i / PER_IP) as u8)).unwrap()).collect();
-        assert!(host.take_slot(ip(200)).is_none());
-        drop(all);
-        assert!(host.take_slot(ip(200)).is_some());
-        assert_eq!(host.slots.lock().unwrap().total, 0);
-        assert!(host.slots.lock().unwrap().per_ip.is_empty());
-    }
 
     #[test]
     fn requests_parse_exactly() {

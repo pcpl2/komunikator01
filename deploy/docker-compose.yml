@@ -6,6 +6,8 @@ services:
     image: ghcr.io/pcpl2/komunikator-server:latest
     container_name: komunikator
     restart: unless-stopped
+    # Serwer zużywa zwykle kilkadziesiąt MB; limit chroni resztę hosta, gdyby coś poszło źle.
+    mem_limit: 512m
     ports:
       - "7700:7700/udp"
     volumes:

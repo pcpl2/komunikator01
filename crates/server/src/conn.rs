@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 use crate::auth::{hash_password, random_token, verify_password, LoginLimiter};
 use crate::room::Registry;
+use crate::slots::{Slot, Slots};
 use crate::store::{Account, RegisterError, Store, StoreError};
 use crate::unix_now;
 
@@ -66,6 +67,8 @@ pub(crate) struct Shared {
     /// Account key (lowercase name) → client runs that were replaced by a login elsewhere.
     /// They may not come back, or a client that missed its notice would kick out the newer one.
     pub(crate) retired: Mutex<HashMap<String, VecDeque<u64>>>,
+    /// Connections that have not logged in yet.
+    pub(crate) pending: Arc<Slots>,
     pub(crate) updates: Arc<crate::updates::Host>,
 }
 
@@ -103,12 +106,26 @@ enum End {
 }
 
 pub(crate) async fn handle(incoming: quinn::Incoming, shared: Arc<Shared>) {
+    let ip = incoming.remote_address().ip();
+    // A forged source address must not use up its real owner's places: from half of them on,
+    // the peer first has to show that it receives packets there.
+    if !incoming.remote_address_validated() && shared.pending.busy(ip) {
+        let _ = incoming.retry();
+        return;
+    }
+    let Some(pending) = shared.pending.take(ip) else {
+        tracing::debug!(%ip, "connection refused: too many without a login");
+        incoming.refuse();
+        return;
+    };
     let Ok(conn) = incoming.await else { return };
     if negotiated_alpn(&conn).as_deref() == Some(protocol::update::UPDATE_ALPN) {
+        // Update connections have their own limit.
+        drop(pending);
         crate::updates::serve(conn, shared.updates.clone()).await;
         return;
     }
-    if let Err(e) = serve(conn, shared).await {
+    if let Err(e) = serve(conn, shared, pending).await {
         tracing::debug!("connection ended: {e:#}");
     }
 }
@@ -117,7 +134,8 @@ fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
     conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.protocol
 }
 
-async fn serve(conn: Connection, shared: Arc<Shared>) -> anyhow::Result<()> {
+/// `pending` is held until the login succeeds.
+async fn serve(conn: Connection, shared: Arc<Shared>, pending: Slot) -> anyhow::Result<()> {
     let (send, mut recv) = timeout(HELLO_TIMEOUT, conn.accept_bi()).await??;
     let mut dec = FrameDecoder::new();
     let hello = match timeout(HELLO_TIMEOUT, read_msg::<ClientMsg>(&mut recv, &mut dec)).await {
@@ -170,6 +188,7 @@ async fn serve(conn: Connection, shared: Arc<Shared>) -> anyhow::Result<()> {
         send_and_close(send, &conn, ServerMsg::SessionReplaced, CLOSE_REPLACED).await;
         return Ok(());
     };
+    drop(pending);
     tracing::info!(%ip, user = %username, kind, id, "joined");
     let writer = tokio::spawn(write_ctrl(send, ctrl_rx, conn.clone()));
 
