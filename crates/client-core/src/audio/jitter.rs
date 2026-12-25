@@ -10,6 +10,8 @@ const MAX_DEPTH: u8 = 10;
 const MAX_MISSING: u8 = 5;
 /// Frames (10 s) without loss before the target depth shrinks by one.
 const SHRINK_AFTER: u32 = 500;
+/// Frames (0.5 s) over which a backlog must be there all the time before one frame is shed.
+const BACKLOG_WINDOW: u32 = 25;
 
 /// Decoding seam so the buffer logic can be tested without Opus.
 pub trait PacketDecoder {
@@ -51,6 +53,9 @@ pub struct JitterBuffer {
     target: u8,
     missing_run: u8,
     clean_frames: u32,
+    /// Frames played in the current backlog window, and the smallest depth seen in it.
+    window_frames: u32,
+    window_min: usize,
 }
 
 impl Default for JitterBuffer {
@@ -68,6 +73,8 @@ impl JitterBuffer {
             target: MIN_DEPTH,
             missing_run: 0,
             clean_frames: 0,
+            window_frames: 0,
+            window_min: usize::MAX,
         }
     }
 
@@ -116,8 +123,10 @@ impl JitterBuffer {
             self.next_seq = self.lowest().expect("buffer is not empty");
             self.playing = true;
             self.missing_run = 0;
+            self.start_window();
         }
 
+        self.shed_backlog(dec, out);
         let depth = self.buffered();
         let seq = self.next_seq;
         let result = if let Some(slot) = self.take(seq) {
@@ -153,6 +162,33 @@ impl JitterBuffer {
             out.fill(0.0);
         }
         Pop::Audio
+    }
+
+    /// A stall that ends in a burst leaves more frames waiting than playback needs, and a
+    /// sender that never pauses gives no gap to drop them in: the delay would stay. Frames
+    /// waiting for a whole window are only delay, so one is skipped per window. It still goes
+    /// through the decoder, whose state depends on every packet.
+    fn shed_backlog<D: PacketDecoder>(&mut self, dec: &mut D, scratch: &mut Pcm) {
+        self.window_min = self.window_min.min(self.buffered());
+        self.window_frames += 1;
+        if self.window_frames < BACKLOG_WINDOW {
+            return;
+        }
+        let spare = self.window_min > self.target as usize + 1;
+        self.start_window();
+        if !spare {
+            return;
+        }
+        if let Some(slot) = self.take(self.next_seq) {
+            // A packet that does not decode is skipped all the same.
+            let _ = dec.decode(Some(&slot.data[..slot.len as usize]), false, scratch);
+            self.next_seq = self.next_seq.wrapping_add(1);
+        }
+    }
+
+    fn start_window(&mut self) {
+        self.window_frames = 0;
+        self.window_min = usize::MAX;
     }
 
     fn grow(&mut self) {
@@ -343,5 +379,67 @@ mod tests {
             next += 1;
         }
         assert_eq!(j.target_depth(), 2);
+    }
+
+    /// Plays a steady stream, `stall` frames of which arrive late in one burst, then `after` more.
+    fn after_stall(stall: u32, after: u32) -> (JitterBuffer, Fake) {
+        let (mut j, mut d) = (JitterBuffer::new(), Fake::default());
+        let mut next = 0;
+        for _ in 0..50 {
+            push(&mut j, next);
+            pop(&mut j, &mut d);
+            next += 1;
+        }
+        for _ in 0..stall {
+            pop(&mut j, &mut d);
+        }
+        for _ in 0..stall {
+            push(&mut j, next);
+            next += 1;
+        }
+        for _ in 0..after {
+            push(&mut j, next);
+            pop(&mut j, &mut d);
+            next += 1;
+        }
+        (j, d)
+    }
+
+    #[test]
+    fn backlog_after_a_stall_is_shed_without_a_pause_in_speech() {
+        // A sender in continuous mode never pauses, so nothing else would end the delay.
+        for stall in [8, 10, 15] {
+            assert!(after_stall(stall, 1).0.buffered() >= 6, "the stall left a backlog");
+            let (j, _) = after_stall(stall, 500);
+            assert!(j.buffered() <= j.target_depth() as usize, "{stall}: {} frames still waiting", j.buffered());
+        }
+    }
+
+    #[test]
+    fn shedding_skips_single_frames_and_keeps_the_order() {
+        let (_, d) = after_stall(10, 500);
+        let played: Vec<u8> = d.calls.iter().filter_map(|c| c.0).collect();
+        for w in played[50..].windows(2) {
+            assert_eq!(w[1], w[0].wrapping_add(1), "every packet still reaches the decoder, in order");
+        }
+    }
+
+    #[test]
+    fn depth_that_dips_to_the_target_is_not_shed() {
+        let (mut j, mut d) = (JitterBuffer::new(), Fake::default());
+        let mut next = 0;
+        let mut pops = 0;
+        // Six packets at a time every six frames: the buffer is needed in full.
+        for _ in 0..100 {
+            for _ in 0..6 {
+                push(&mut j, next);
+                next += 1;
+            }
+            for _ in 0..6 {
+                assert_eq!(pop(&mut j, &mut d), Pop::Audio);
+                pops += 1;
+            }
+        }
+        assert_eq!(d.calls.len(), pops, "one packet per frame played, none skipped");
     }
 }
