@@ -19,6 +19,17 @@ impl Default for Sounds {
     }
 }
 
+/// The program's colours.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// As Windows' app theme, followed live.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WindowRect {
     pub x: i32,
@@ -50,6 +61,7 @@ pub struct Settings {
     pub autostart: bool,
     pub run_as_admin: bool,
     pub always_on_top: bool,
+    pub theme: Theme,
     pub window: Option<WindowRect>,
     pub volumes: VolumeBook,
 }
@@ -72,6 +84,7 @@ impl Default for Settings {
             autostart: false,
             run_as_admin: false,
             always_on_top: false,
+            theme: Theme::Auto,
             window: None,
             volumes: VolumeBook::default(),
         }
@@ -204,6 +217,7 @@ mod tests {
             autostart: true,
             run_as_admin: true,
             always_on_top: true,
+            theme: Theme::Dark,
             window: Some(WindowRect { x: -1200, y: 30, w: 800, h: 600 }),
             volumes,
         };
@@ -213,6 +227,7 @@ mod tests {
         let (_, loaded, broken) = SettingsStore::load(&p);
         assert_eq!(loaded, s);
         assert!(broken.is_none());
+        assert!(std::fs::read_to_string(&p).unwrap().contains("theme = \"dark\""));
     }
 
     #[test]

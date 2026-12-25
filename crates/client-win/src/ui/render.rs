@@ -13,22 +13,24 @@ use windows::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, HTREEITEM, LVITEMW, LVIF_TEXT, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
+    ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, HIMAGELIST, ILC_COLOR32, ILC_MASK, TVIS_STATEIMAGEMASK,
+    TVM_SETIMAGELIST, TVSIL_STATE, DRAWITEMSTRUCT, HTREEITEM, LVITEMW, LVIF_TEXT, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
     LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, SBT_OWNERDRAW, SB_SETTEXTW, TREE_VIEW_ITEM_STATE_FLAGS, TVE_EXPAND,
     TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVITEMW, TVIS_BOLD,
     TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_EXPAND, TVM_INSERTITEMW, TVM_SETITEMW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, SendMessageW, SetWindowTextW, WM_GETFONT, WM_SETREDRAW,
+    DestroyIcon, GetClientRect, SendMessageW, SetWindowTextW, WM_GETFONT, WM_SETREDRAW,
 };
 
+use super::icons::{make_icon, member_pixels, MemberIcon};
 use super::text::{
-    chat_diff, chat_rows, deafen_label, member_text, mute_label, room_text, same_tree_shape,
+    chat_diff, chat_rows, deafen_label, member_icon, member_text, mute_label, room_text, same_tree_shape,
     notice_text, status_text, TreeItem,
 };
 use super::theme;
-use super::wide::wide;
+use super::wide::{scale, wide};
 
 /// The child controls the view is drawn into.
 pub struct Controls {
@@ -150,7 +152,7 @@ impl Render {
                 let mine = Some(room.id) == my_room;
                 for ((m, was), item) in room.members.iter().zip(&old.members).zip(members) {
                     if m != was {
-                        set_item_text(tree, *item, &member_text(m, mine));
+                        set_member(tree, *item, &member_text(m, mine), member_icon(m));
                     }
                 }
             }
@@ -161,11 +163,14 @@ impl Render {
                 .iter()
                 .map(|r| {
                     let mine = Some(r.id) == my_room;
-                    let room = insert_item(tree, TVI_ROOT, &room_text(r), TreeItem::Room(r.id), mine);
+                    let room = insert_item(tree, TVI_ROOT, &room_text(r), TreeItem::Room(r.id), mine, None);
                     let members = r
                         .members
                         .iter()
-                        .map(|m| insert_item(tree, room, &member_text(m, mine), TreeItem::Member(m.id), false))
+                        .map(|m| {
+                            let (text, icon) = (member_text(m, mine), Some(member_icon(m)));
+                            insert_item(tree, room, &text, TreeItem::Member(m.id), false, icon)
+                        })
                         .collect();
                     unsafe { SendMessageW(tree, TVM_EXPAND, Some(WPARAM(TVE_EXPAND.0 as usize)), Some(LPARAM(room.0))) };
                     (room, members)
@@ -276,16 +281,48 @@ fn redraw(hwnd: HWND, on: bool) {
     }
 }
 
-fn insert_item(tree: HWND, parent: HTREEITEM, text: &str, item: TreeItem, bold: bool) -> HTREEITEM {
+/// Gives the tree the member icons for `dpi`, replacing those of an earlier one.
+pub fn set_member_icons(tree: HWND, dpi: u32) {
+    let size = scale(16, dpi);
+    unsafe {
+        let list = ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, MemberIcon::ALL.len() as i32 + 1, 0);
+        // State image 0 means "no image", so the list's first place is never shown.
+        for icon in std::iter::once(MemberIcon::None).chain(MemberIcon::ALL) {
+            let h = make_icon(&member_pixels(icon, size as u32), size as u32);
+            ImageList_ReplaceIcon(list, -1, h);
+            let _ = DestroyIcon(h);
+        }
+        let old = SendMessageW(tree, TVM_SETIMAGELIST, Some(WPARAM(TVSIL_STATE as usize)), Some(LPARAM(list.0)));
+        if old.0 != 0 {
+            let _ = ImageList_Destroy(Some(HIMAGELIST(old.0)));
+        }
+    }
+}
+
+/// The item state that shows `icon` (see `set_member_icons`).
+fn icon_state(icon: MemberIcon) -> TREE_VIEW_ITEM_STATE_FLAGS {
+    let index = MemberIcon::ALL.iter().position(|i| *i == icon).unwrap_or(0) as u32 + 1;
+    TREE_VIEW_ITEM_STATE_FLAGS(index << 12)
+}
+
+fn insert_item(
+    tree: HWND,
+    parent: HTREEITEM,
+    text: &str,
+    item: TreeItem,
+    bold: bool,
+    icon: Option<MemberIcon>,
+) -> HTREEITEM {
     let mut w = wide(text);
+    let state = if bold { TVIS_BOLD.0 } else { 0 } | icon.map_or(0, |i| icon_state(i).0);
     let ins = TVINSERTSTRUCTW {
         hParent: parent,
         hInsertAfter: TVI_LAST,
         Anonymous: TVINSERTSTRUCTW_0 {
             item: TVITEMW {
                 mask: TVIF_TEXT | TVIF_PARAM | TVIF_STATE,
-                state: if bold { TVIS_BOLD } else { TREE_VIEW_ITEM_STATE_FLAGS(0) },
-                stateMask: TVIS_BOLD,
+                state: TREE_VIEW_ITEM_STATE_FLAGS(state),
+                stateMask: TREE_VIEW_ITEM_STATE_FLAGS(TVIS_BOLD.0 | TVIS_STATEIMAGEMASK.0),
                 pszText: PWSTR(w.as_mut_ptr()),
                 lParam: LPARAM(item.to_param()),
                 ..Default::default()
@@ -296,9 +333,16 @@ fn insert_item(tree: HWND, parent: HTREEITEM, text: &str, item: TreeItem, bold: 
     HTREEITEM(r.0)
 }
 
-fn set_item_text(tree: HWND, item: HTREEITEM, text: &str) {
+fn set_member(tree: HWND, item: HTREEITEM, text: &str, icon: MemberIcon) {
     let mut w = wide(text);
-    let it = TVITEMW { mask: TVIF_TEXT, hItem: item, pszText: PWSTR(w.as_mut_ptr()), ..Default::default() };
+    let it = TVITEMW {
+        mask: TVIF_TEXT | TVIF_STATE,
+        hItem: item,
+        state: icon_state(icon),
+        stateMask: TVIS_STATEIMAGEMASK,
+        pszText: PWSTR(w.as_mut_ptr()),
+        ..Default::default()
+    };
     unsafe { SendMessageW(tree, TVM_SETITEMW, None, Some(LPARAM(&it as *const _ as isize))) };
 }
 

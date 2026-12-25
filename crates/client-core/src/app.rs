@@ -8,7 +8,7 @@ use protocol::{MemberId, RoomChoice, RoomErrorReason, RoomId, PROTOCOL_VERSION};
 
 use crate::audio::activity::DeviceState;
 use crate::chat::{find_links, sanitize_name};
-use crate::e2e::{E2eEvent, IdentityPublic, Trust};
+use crate::e2e::{E2eEvent, IdentityPublic, Trust, VoiceState};
 use crate::lobby::{Lobby, RoomChange};
 use crate::net::session::{ChatLine, ChatSendError, FatalReason, SessionCommand, SessionEvent};
 use crate::settings::Settings;
@@ -75,6 +75,8 @@ pub struct MemberView {
     pub speaking: bool,
     pub percent: u16,
     pub locally_muted: bool,
+    /// What they switched off themselves; known only in my room (and for me).
+    pub voice: VoiceState,
     pub trust: Option<Trust>,
     pub code: Option<String>,
 }
@@ -134,6 +136,7 @@ struct E2eInfo {
     identity: IdentityPublic,
     trust: Trust,
     code: String,
+    voice: VoiceState,
 }
 
 pub struct AppState {
@@ -261,7 +264,15 @@ impl AppState {
             }
             SessionEvent::E2e(E2eEvent::Member { id, name, identity, trust, code }) => {
                 if self.in_my_room(id) {
-                    self.e2e.insert(id, E2eInfo { name, identity, trust, code });
+                    // Repeated when only the trust changed; another device reports anew.
+                    let voice = self.e2e.get(&id).filter(|i| i.identity == identity).map(|i| i.voice);
+                    let voice = voice.unwrap_or_default();
+                    self.e2e.insert(id, E2eInfo { name, identity, trust, code, voice });
+                }
+            }
+            SessionEvent::E2e(E2eEvent::Voice { id, state }) => {
+                if let Some(info) = self.e2e.get_mut(&id) {
+                    info.voice = state;
                 }
             }
             SessionEvent::E2e(E2eEvent::Rejected { id, .. }) => {
@@ -401,6 +412,11 @@ impl AppState {
 
     pub fn muted(&self) -> bool {
         self.view.muted
+    }
+
+    /// What I have muted, for the others to see.
+    pub fn voice(&self) -> VoiceState {
+        VoiceState { muted: self.view.muted, deafened: self.view.deafened }
     }
 
     pub fn deafened(&self) -> bool {
@@ -578,6 +594,7 @@ impl AppState {
                             speaking: if me { self.me_speaking } else { self.speaking.contains(&m.id) },
                             percent: if me { 100 } else { book.percent(&name) },
                             locally_muted: !me && book.is_muted(&name),
+                            voice: if me { self.voice() } else { e2e.map(|e| e.voice).unwrap_or_default() },
                             trust: e2e.map(|e| e.trust),
                             code: e2e.map(|e| e.code.clone()),
                             name,
@@ -831,6 +848,29 @@ mod tests {
         );
         assert!(s.on_devices(Ok, Ok));
         assert_eq!(s.view().audio_trouble, None);
+    }
+
+    #[test]
+    fn members_show_what_they_muted() {
+        let muted = VoiceState { muted: true, deafened: false };
+        let voice = |state| SessionEvent::E2e(E2eEvent::Voice { id: 2, state });
+        let mut s = online();
+        s.on_event(e2e(2, "ola", Trust::Known));
+        assert_eq!(member(&s, 2).voice, VoiceState::default());
+        s.on_event(voice(muted));
+        assert_eq!(member(&s, 2).voice, muted);
+        // The same device verified: still muted.
+        s.on_event(e2e(2, "ola", Trust::Verified));
+        assert_eq!(member(&s, 2).voice, muted);
+        s.on_event(voice(VoiceState::default()));
+        assert_eq!(member(&s, 2).voice, VoiceState::default());
+        // Out of my room nothing is known.
+        s.on_event(voice(muted));
+        s.on_event(SessionEvent::MemberMoved { id: 2, room: Some(11) });
+        assert_eq!(member(&s, 2).voice, VoiceState::default());
+        // My own line follows my buttons.
+        s.on_action(Action::ToggleDeafen);
+        assert_eq!(member(&s, 1).voice, VoiceState { muted: false, deafened: true });
     }
 
     #[test]

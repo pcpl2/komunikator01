@@ -236,8 +236,14 @@ fn main() -> anyhow::Result<()> {
                     };
                     match verb.as_str() {
                         "q" => return 0,
-                        "m" => toggle("mikrofon wyciszony", &controls.muted),
-                        "d" => toggle("dźwięk wyciszony", &controls.deafened),
+                        "m" => {
+                            toggle("mikrofon wyciszony", &controls.muted);
+                            send(voice_command(&controls));
+                        }
+                        "d" => {
+                            toggle("dźwięk wyciszony", &controls.deafened);
+                            send(voice_command(&controls));
+                        }
                         "k" => roster.print(),
                         "p" => match &lobby {
                             Some(l) => format_rooms(l).iter().for_each(|l| println!("{l}")),
@@ -398,6 +404,15 @@ fn toggle(label: &str, flag: &AtomicBool) {
     println!("{label}: {}", if now { "TAK" } else { "nie" });
 }
 
+/// Tells the others in the room what is muted now.
+fn voice_command(c: &client_win::pipeline::Controls) -> client_core::net::session::SessionCommand {
+    let state = client_core::e2e::VoiceState {
+        muted: c.muted.load(Ordering::Relaxed),
+        deafened: c.deafened.load(Ordering::Relaxed),
+    };
+    client_core::net::session::SessionCommand::Voice(state)
+}
+
 fn print_event(e: &SessionEvent, now: (u16, u16)) {
     match e {
         SessionEvent::Connecting => println!("łączenie…"),
@@ -444,6 +459,8 @@ fn print_event(e: &SessionEvent, now: (u16, u16)) {
                 Trust::Verified => println!("e2e: {name} (id {id}) — zweryfikowany; kod: {code}"),
             }
         }
+        // Printed from `lobby_line`, which knows the name.
+        SessionEvent::E2e(E2eEvent::Voice { .. }) => {}
         SessionEvent::E2e(E2eEvent::Rejected { id, reason }) => {
             println!("e2e: odrzucono ogłoszenie klucza od uczestnika {id}: {}", describe_reject(reason))
         }
@@ -471,6 +488,14 @@ fn lobby_line(lobby: Option<&Lobby>, e: &SessionEvent) -> Option<String> {
         }
         SessionEvent::MemberMoved { id, room: None } => format!("{} wychodzi z pokoju", person(*id)),
         SessionEvent::RoomDeleted(id) => format!("usunięto pokój {}", room(*id)),
+        SessionEvent::E2e(E2eEvent::Voice { id, state }) => {
+            let what = match (state.muted, state.deafened) {
+                (_, true) => "nikogo nie słyszy, mikrofon wyciszony",
+                (true, false) => "mikrofon wyciszony",
+                (false, false) => "mikrofon włączony",
+            };
+            format!("{}: {what}", person(*id))
+        }
         _ => return None,
     })
 }
@@ -937,6 +962,13 @@ mod tests {
         assert_eq!(line(SessionEvent::RoomDeleted(11)).as_deref(), Some("usunięto pokój Ranked"));
         assert_eq!(line(SessionEvent::MemberLeft(99)).as_deref(), Some("- uczestnik 99 wychodzi"));
         assert_eq!(line(SessionEvent::Connecting), None);
+        let voice = |muted, deafened| {
+            let state = client_core::e2e::VoiceState { muted, deafened };
+            line(SessionEvent::E2e(E2eEvent::Voice { id: 3, state }))
+        };
+        assert_eq!(voice(true, false).as_deref(), Some("ala: mikrofon wyciszony"));
+        assert_eq!(voice(true, true).as_deref(), Some("ala: nikogo nie słyszy, mikrofon wyciszony"));
+        assert_eq!(voice(false, false).as_deref(), Some("ala: mikrofon włączony"));
         assert_eq!(
             lobby_line(None, &SessionEvent::MemberMoved { id: 3, room: Some(12) }).as_deref(),
             Some("uczestnik 3 przechodzi do pokoju 12")

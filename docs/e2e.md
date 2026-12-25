@@ -30,6 +30,8 @@ Serwer rozsyła ten sam zaszyfrowany datagram wszystkim i nie zna żadnego klucz
 
 Gdy ktoś wchodzi do pokoju lub z niego wychodzi, każdy uczestnik tworzy nowy klucz nadawcy (nowa epoka) i rozsyła go kanałami parami. Przełączenie na nowy klucz następuje po 500 ms, żeby odbiorcy zdążyli go dostać. Kolejne zmiany w tym czasie są łączone w jedną rotację, ale przełączenie przesuwa się najwyżej o 1 s ponad pierwszy termin, więc ciągłe wchodzenie i wychodzenie nie utrzyma starego klucza u kogoś, kto już wyszedł. Odbiorca przez 2 s po zmianie nadal przyjmuje poprzednią epokę, więc rotacja nie robi przerwy w dźwięku. Odbiorca trzyma najwyżej trzy klucze danego nadawcy: najnowszy, ten, którym ostatnio przyszedł dźwięk, oraz poprzedni najnowszy, dopóki najnowszym nie przyjdzie pierwsza ramka. Dzięki temu nadawca, który milczał (VAD) w chwili przełączenia, nie traci słuchaczy, gdy w międzyczasie przyjdzie kolejna rotacja.
 
+Tymi samymi kanałami parami idzie informacja, że ktoś wyciszył mikrofon albo wszystkich. Serwer jej nie zna. Program, który nie zna danego rodzaju wiadomości, pomija ją, więc nowy rodzaj nie wymaga nowej wersji protokołu.
+
 Nowa osoba nie usłyszy rozmowy sprzed swojego wejścia, a wychodzący nie usłyszy rozmowy po wyjściu. Zasada dolna (key floor): tożsamość nigdy nie dostaje klucza, którym zaszyfrowano już dźwięk przed otwarciem jej kanału. Jeśli taki klucz byłby jedynym dostępnym, nadawca najpierw robi rotację i wysyła świeży, jeszcze nieużyty.
 
 ## Pokój w ogłoszeniu

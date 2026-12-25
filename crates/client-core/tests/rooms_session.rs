@@ -191,3 +191,26 @@ async fn the_first_login_lands_in_the_room_asked_for() {
         other => panic!("expected Connected, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn the_room_sees_who_is_muted_also_after_a_move() {
+    use client_core::e2e::{E2eEvent, VoiceState};
+    let muted = VoiceState { muted: true, deafened: false };
+    let is_mute = |e: &SessionEvent| matches!(e, SessionEvent::E2e(E2eEvent::Voice { state, .. }) if *state == muted);
+    let dir = tempfile::tempdir().unwrap();
+    let srv = server::start(config(&dir, 0)).await.unwrap();
+    let (mut a, _dev_a) = session(&srv, "ala", "x", srv.fingerprint());
+    // Muted before the login is even through.
+    a.commands.send(SessionCommand::Voice(muted)).unwrap();
+    let a_id = connected(&mut a).await;
+    let (mut b, _dev_b) = session(&srv, "ola", "x", srv.fingerprint());
+    connected(&mut b).await;
+    let seen = wait_for(&mut b, Duration::from_secs(5), is_mute).await;
+    assert!(matches!(seen, Some(SessionEvent::E2e(E2eEvent::Voice { id, .. })) if id == a_id), "{seen:?}");
+    // New rooms mean new keys; the state goes along.
+    let gra = create_room(&mut a, "Gra").await;
+    for h in [&a, &b] {
+        h.commands.send(SessionCommand::JoinRoom(gra)).unwrap();
+    }
+    assert!(wait_for(&mut b, Duration::from_secs(5), is_mute).await.is_some(), "lost on the way to another room");
+}

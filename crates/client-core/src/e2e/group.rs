@@ -27,7 +27,7 @@ use super::announce::{sign_announce, verify_announce, AnnounceError};
 use super::audio::{AudioOpener, AudioSealer, SenderKey};
 use super::chat::{ChatError, ChatOpener, ChatReplay, ChatSealer};
 use super::identity::{Identity, IdentityPublic};
-use super::pair::{Inner, PairChannel, PairError};
+use super::pair::{Inner, PairChannel, PairError, VoiceState};
 use super::trust::{safety_code, KnownDevices, Trust};
 
 /// Delay between generating a new sender key and sealing with it.
@@ -49,6 +49,8 @@ const REANNOUNCE: Duration = Duration::from_secs(30 * 60);
 pub enum E2eEvent {
     Member { id: MemberId, name: String, identity: IdentityPublic, trust: Trust, code: String },
     Rejected { id: MemberId, reason: AnnounceError },
+    /// What a member has muted changed; until the first one, nothing.
+    Voice { id: MemberId, state: VoiceState },
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +83,8 @@ struct Peer {
     /// keys are not shadowed by another device's key of the same epoch. Replay state lives in
     /// `E2e::chat_replay`, so neither a rebuilt link nor a recreated peer resets it.
     chat: Option<ChatOpener>,
+    /// As last reported to the caller for this identity.
+    voice: VoiceState,
 }
 
 struct Link {
@@ -117,6 +121,8 @@ pub struct E2e {
     /// `(instant, unix ms)` at construction, to derive wall-clock time for re-announces.
     base: (Instant, u64),
     last_announce: Instant,
+    /// What I have muted, as the others should see it.
+    voice: VoiceState,
 }
 
 /// `e` is `min` or newer in wrapping u16 epoch order.
@@ -136,6 +142,15 @@ fn send_key(out: &mut Output, to: MemberId, link: &mut Link, min_epoch: u16, key
         relay(out, to, blob);
         #[cfg(test)]
         out.keys_sent.push((to, key.epoch));
+    }
+}
+
+fn send_voice(out: &mut Output, to: MemberId, link: &mut Link, state: VoiceState) {
+    if !link.channel.is_ready() {
+        return;
+    }
+    if let Ok(blob) = link.channel.send(&Inner::Voice(state)) {
+        relay(out, to, blob);
     }
 }
 
@@ -162,7 +177,7 @@ fn hello(out: &mut Output, to: MemberId, link: &mut Link, now: Instant) {
 
 impl Peer {
     fn new(name: String, min_epoch: u16) -> Self {
-        Self { name, min_epoch, identity: None, link: None, chat: None }
+        Self { name, min_epoch, identity: None, link: None, chat: None, voice: VoiceState::default() }
     }
 }
 
@@ -213,6 +228,7 @@ impl E2e {
             clock: now,
             base: (now, now_ms),
             last_announce: now,
+            voice: VoiceState::default(),
         };
         (e2e, out)
     }
@@ -367,6 +383,7 @@ impl E2e {
         if let Some(peer) = self.peers.get_mut(&from) {
             peer.identity = Some(identity);
             peer.link = None;
+            peer.voice = VoiceState::default();
             if peer.chat.as_ref().map(ChatOpener::owner) != Some(&identity.sign) {
                 peer.chat = Some(ChatOpener::new(&identity.sign));
             }
@@ -400,6 +417,12 @@ impl E2e {
                 }
                 link.opener.add_key(key);
             }
+            Ok((_, Some(Inner::Voice(state)))) => {
+                if peer.voice != state {
+                    peer.voice = state;
+                    out.events.push(E2eEvent::Voice { id: from, state });
+                }
+            }
             Ok((reply, None)) => {
                 // A handshake completed (a new session): (re)send my keys over it.
                 if let Some(r) = reply {
@@ -411,12 +434,28 @@ impl E2e {
                 if let Some(p) = &self.pending {
                     send_key(&mut out, from, link, min_epoch, &p.key);
                 }
+                send_voice(&mut out, from, link, self.voice);
             }
             // Junk or a replay says nothing about our session.
             Err(PairError::Malformed | PairError::Replay | PairError::Exhausted) => {}
             // The peer holds a session we cannot use (e.g. after a stale or replayed Hello1):
             // the initiator starts over (rate-limited). A responder waits for the next Hello1.
             Err(_) => hello(&mut out, from, link, now),
+        }
+        out
+    }
+
+    /// Tells the room what I have muted; whoever joins later learns it with my keys.
+    pub fn set_voice(&mut self, state: VoiceState) -> Output {
+        let mut out = Output::default();
+        if self.voice == state {
+            return out;
+        }
+        self.voice = state;
+        for (&id, peer) in &mut self.peers {
+            if let Some(link) = peer.link.as_mut() {
+                send_voice(&mut out, id, link, state);
+            }
         }
         out
     }
@@ -1618,5 +1657,60 @@ mod tests {
         assert_eq!(read(&mut net, a, m, &forged).as_deref(), Ok("cisza"), "the forged blob did open");
         let next = chat(&mut net, b, "druga");
         assert_eq!(read(&mut net, a, b, &next).as_deref(), Ok("druga"));
+    }
+
+    fn voices(net: &mut Net, who: MemberId) -> Vec<(MemberId, VoiceState)> {
+        let mut out = Vec::new();
+        net.client(who).events.retain(|e| match e {
+            E2eEvent::Voice { id, state } => {
+                out.push((*id, *state));
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+
+    const MUTED: VoiceState = VoiceState { muted: true, deafened: false };
+
+    #[test]
+    fn a_mute_reaches_everyone_in_the_room() {
+        let (mut net, ids) = room(&["a", "b", "c"]);
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        assert!(voices(&mut net, b).is_empty(), "nothing is muted at first");
+        net.call(a, |e, _, _| e.set_voice(MUTED));
+        net.deliver();
+        assert_eq!(voices(&mut net, b), [(a, MUTED)]);
+        assert_eq!(voices(&mut net, c), [(a, MUTED)]);
+        net.call(a, |e, _, _| e.set_voice(VoiceState::default()));
+        net.deliver();
+        assert_eq!(voices(&mut net, b), [(a, VoiceState::default())]);
+    }
+
+    #[test]
+    fn a_newcomer_learns_who_is_already_muted() {
+        let (mut net, ids) = room(&["a", "b"]);
+        let (a, b) = (ids[0], ids[1]);
+        net.call(a, |e, _, _| e.set_voice(MUTED));
+        net.deliver();
+        let c = net.join("c");
+        net.deliver();
+        assert_eq!(voices(&mut net, c), [(a, MUTED)], "and nothing about b, who is not");
+        // Setting the same again tells nobody anything.
+        voices(&mut net, b);
+        let before = net.relays.len();
+        net.call(a, |e, _, _| e.set_voice(MUTED));
+        net.deliver();
+        assert_eq!(net.relays.len(), before);
+    }
+
+    #[test]
+    fn a_member_whose_key_changed_is_told_nothing() {
+        let (mut net, ids) = room(&["a", "b"]);
+        let (a, b) = (ids[0], ids[1]);
+        net.client(a).e2e.peers.get_mut(&b).unwrap().link = None;
+        let before = net.relays.len();
+        net.call(a, |e, _, _| e.set_voice(MUTED));
+        assert_eq!(net.relays.len(), before);
     }
 }

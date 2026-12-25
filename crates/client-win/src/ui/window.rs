@@ -330,12 +330,8 @@ impl Window {
             }
             // Windows' app theme was switched: follow it at once.
             WM_SETTINGCHANGE if theme::is_theme_change(lp) => {
-                if theme::refresh() {
-                    theme::apply(hwnd);
-                    if let Some(c) = self.controls.get() {
-                        render::restyle_status(c.status);
-                    }
-                }
+                theme::refresh();
+                self.restyle();
                 None
             }
             WM_GETMINMAXINFO => {
@@ -593,6 +589,14 @@ impl Window {
         }
     }
 
+    /// Draws the window in the current theme.
+    fn restyle(&self) {
+        theme::apply(self.hwnd());
+        if let Some(c) = self.controls.get() {
+            render::restyle_status(c.status);
+        }
+    }
+
     /// Runs the settings dialog (no state borrowed while it is open) and applies the result.
     fn settings_dialog(&self) {
         let hwnd = self.hwnd();
@@ -619,6 +623,10 @@ impl Window {
             open_account: &open_account,
         };
         if let Some(new) = dialogs::settings_dialog(hwnd, &current, env) {
+            if new.theme != current.theme {
+                theme::choose(new.theme);
+                self.restyle();
+            }
             self.with_app(|app| app.apply_settings(new));
         }
         // Back to what the settings say, whether the dialog tried others or not.
@@ -765,6 +773,7 @@ impl Window {
         let Some(c) = self.controls.get() else { return };
         let fonts = layout::make_fonts(self.dpi.get());
         layout::set_fonts(c, fonts);
+        render::set_member_icons(c.tree, self.dpi.get());
         let (old_normal, old_bold) = self.fonts.replace(fonts);
         for f in [old_normal, old_bold] {
             if !f.is_invalid() {

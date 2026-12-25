@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use client_core::app::trust_label;
 use client_core::e2e::Trust;
-use client_core::settings::{Settings, Sounds};
+use client_core::settings::{Settings, Sounds, Theme};
 use protocol::invite::{decode_invite, Invite};
 use protocol::{normalize_username, MIN_PASSWORD_CHARS};
 use windows::core::{w, PCWSTR};
@@ -282,6 +282,7 @@ pub struct SettingsInput {
     pub sounds: Sounds,
     pub autostart: bool,
     pub run_as_admin: bool,
+    pub theme: Theme,
 }
 
 impl SettingsInput {
@@ -298,6 +299,7 @@ impl SettingsInput {
             sounds: s.sounds.clone(),
             autostart: s.autostart,
             run_as_admin: s.run_as_admin,
+            theme: s.theme,
         }
     }
 
@@ -313,6 +315,7 @@ impl SettingsInput {
         s.sounds = self.sounds;
         s.autostart = self.autostart;
         s.run_as_admin = self.run_as_admin;
+        s.theme = self.theme;
     }
 }
 
@@ -642,9 +645,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_ERASEBKGND if theme::erase(hwnd, HDC(wp.0 as *mut c_void)) => LRESULT(1),
             WM_SETTINGCHANGE if theme::is_theme_change(lp) => {
-                if theme::refresh() {
-                    theme::apply(hwnd);
-                }
+                theme::refresh();
+                theme::apply(hwnd);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -993,6 +995,11 @@ const ID_ACCOUNT: u16 = 514;
 const ID_DENOISE: u16 = 515;
 const ID_CONTINUOUS: u16 = 516;
 const ID_ECHO: u16 = 517;
+const ID_THEME: u16 = 518;
+
+/// The theme choices, in the order shown.
+const THEMES: [(Theme, &str); 3] =
+    [(Theme::Auto, "Automatyczny (jak w Windows)"), (Theme::Light, "Jasny"), (Theme::Dark, "Ciemny")];
 
 const HOTKEY_TAKEN_KEPT: &str = "OK zapisze go mimo to";
 
@@ -1004,17 +1011,20 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
     let (fx, fw) = (m + lw, w - 2 * m - lw);
     let mut y = m;
 
-    let combo = |id: u16, label: &str, list: &[(String, String)], saved: Option<&str>, y: i32| {
+    let choice = |id: u16, label: &str, labels: &[String], selected: usize, y: i32| {
         d.label(label, m, y + 4, lw, 16);
         let style = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
         let c = d.control(WC_COMBOBOXW, "", style, WINDOW_EX_STYLE::default(), id, fx, y, fw, 220);
-        let (labels, ids, selected) = device_choices(list, saved);
-        for l in &labels {
+        for l in labels {
             let t = wide(l);
             unsafe { SendMessageW(c, CB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize))) };
         }
         unsafe { SendMessageW(c, CB_SETCURSEL, Some(WPARAM(selected)), None) };
-        (c, ids)
+        c
+    };
+    let combo = |id: u16, label: &str, list: &[(String, String)], saved: Option<&str>, y: i32| {
+        let (labels, ids, selected) = device_choices(list, saved);
+        (choice(id, label, &labels, selected, y), ids)
     };
     let (capture, capture_ids) = combo(ID_CAPTURE, "Mikrofon", &env.capture_devices, current.capture.as_deref(), y);
     y += 32;
@@ -1073,7 +1083,11 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
     let autostart = d.checkbox(ID_AUTOSTART, "Uruchamiaj z Windows", current.autostart, m, y + 48, cw);
     let admin_text = "Uruchamiaj jako administrator (gdy skróty nie działają w grze)";
     let admin = d.checkbox(ID_ADMIN, admin_text, current.run_as_admin, m, y + 72, cw);
-    y += 106;
+    y += 102;
+    let themes = THEMES.map(|(_, label)| label.to_owned());
+    let theme_now = THEMES.iter().position(|(t, _)| *t == current.theme).unwrap_or(0);
+    let theme = choice(ID_THEME, "Motyw", &themes, theme_now, y);
+    y += 38;
     d.button(ID_ACCOUNT, "Konto…", false, m, y, 88);
     d.button(ID_OK, "OK", true, w - m - 2 * 88 - 8, y, 88);
     d.button(ID_CANCEL, "Anuluj", false, w - m - 88, y, 88);
@@ -1085,10 +1099,8 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
     };
     level();
     unsafe { SetTimer(Some(d.hwnd), TIMER_LEVEL, 100, None) };
-    let selected = |c: HWND, ids: &[Option<String>]| {
-        let i = unsafe { SendMessageW(c, CB_GETCURSEL, None, None) }.0;
-        usize::try_from(i).ok().and_then(|i| ids.get(i).cloned()).flatten()
-    };
+    let index = |c: HWND| usize::try_from(unsafe { SendMessageW(c, CB_GETCURSEL, None, None) }.0).ok();
+    let selected = |c: HWND, ids: &[Option<String>]| index(c).and_then(|i| ids.get(i).cloned()).flatten();
     let key_value = |h: HWND| (unsafe { SendMessageW(h, HKM_GETHOTKEY, None, None) }.0 & 0xFFFF) as u16;
     // Hotkeys already reported as taken; OK with the same ones keeps them.
     let mut acknowledged: Option<(Option<String>, Option<String>)> = None;
@@ -1132,6 +1144,7 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
                     sounds: Sounds { join_leave: checked(sound_join), chat: checked(sound_chat) },
                     autostart: checked(autostart),
                     run_as_admin: checked(admin),
+                    theme: index(theme).and_then(|i| THEMES.get(i)).map_or(current.theme, |t| t.0),
                 });
             }
             _ => {}
@@ -1597,6 +1610,9 @@ mod tests {
                         let value = hotkey::to_control_value(&taken);
                         SendMessageW(scripted::item(d, ID_HOTKEY_MUTE), HKM_SETHOTKEY, Some(WPARAM(value.into())), None);
                         SendMessageW(scripted::item(d, ID_CAPTURE), CB_SETCURSEL, Some(WPARAM(1)), None);
+                        if let Ok(c) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(d), ID_THEME.into()) {
+                            SendMessageW(c, CB_SETCURSEL, Some(WPARAM(2)), None);
+                        }
                         SendMessageW(scripted::item(d, ID_SENSITIVITY), TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(80)));
                         SendMessageW(scripted::item(d, ID_SOUND_CHAT), BM_SETCHECK, Some(WPARAM(0)), None);
                         SendMessageW(scripted::item(d, ID_DENOISE), BM_SETCHECK, Some(WPARAM(0)), None);
@@ -1631,6 +1647,8 @@ mod tests {
         want.continuous = true;
         assert!(current.echo_cancellation, "on by default");
         want.echo_cancellation = false;
+        assert_eq!(current.theme, Theme::Auto, "follows Windows by default");
+        want.theme = Theme::Dark;
         assert_eq!(result, Some(want));
         assert!(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) }.as_bool());
         unsafe {

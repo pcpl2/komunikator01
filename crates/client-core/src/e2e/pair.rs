@@ -13,9 +13,21 @@ pub enum PairMsg {
     Data(Vec<u8>),
 }
 
+/// What a member has switched off, for the others in the room to see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceState {
+    /// The microphone is muted.
+    pub muted: bool,
+    /// Hears nobody (which silences the microphone too).
+    pub deafened: bool,
+}
+
+/// Append new variants only. A program that does not know one refuses the message and
+/// carries on (`receive` returns `Malformed`), so a new variant needs no new protocol version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Inner {
     SenderKey { epoch: u16, key: [u8; 32] },
+    Voice(VoiceState),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +241,28 @@ mod tests {
 
     fn key_msg(n: u8) -> Inner {
         Inner::SenderKey { epoch: n as u16, key: [n; 32] }
+    }
+
+    /// Programs from before `Inner::Voice` get it from newer ones.
+    #[test]
+    fn a_message_of_an_unknown_kind_does_not_disturb_the_channel() {
+        let (a, b) = pair();
+        let (mut x, mut y) = (PairChannel::new(&a, &b.public()), PairChannel::new(&b, &a.public()));
+        if !x.initiator {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let h1 = x.start().unwrap();
+        let h2 = y.receive(&h1).unwrap().0.unwrap();
+        x.receive(&h2).unwrap();
+        let s = x.session.as_mut().unwrap();
+        let unknown = [99u8, 1, 0];
+        let mut data = vec![0u8; NONCE_LEN + unknown.len() + 16];
+        data[..NONCE_LEN].copy_from_slice(&s.send_nonce.to_le_bytes());
+        s.transport.write_message(s.send_nonce, &unknown, &mut data[NONCE_LEN..]).unwrap();
+        s.send_nonce += 1;
+        assert_eq!(y.receive(&enc(PairMsg::Data(data))), Err(PairError::Malformed));
+        let next = x.send(&key_msg(5)).unwrap();
+        assert_eq!(y.receive(&next).unwrap().1, Some(key_msg(5)));
     }
 
     fn enc(m: PairMsg) -> Vec<u8> {

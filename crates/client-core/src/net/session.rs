@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use super::{client_config, Backoff, SERVER_NAME};
 use crate::audio::frame::{EncodedFrame, IncomingFrame, MAX_PACKET};
 use crate::chat::{self, ChatTextError};
-use crate::e2e::{ChatReplay, E2e, E2eEvent, Identity, KnownDevices, Output, TAG_LEN};
+use crate::e2e::{ChatReplay, E2e, E2eEvent, Identity, KnownDevices, Output, VoiceState, TAG_LEN};
 use crate::lobby::{Lobby, RoomChange};
 
 /// Close code the server uses when this account logged in elsewhere.
@@ -159,6 +159,8 @@ pub enum SessionCommand {
     CreateRoom(String),
     DeleteRoom(RoomId),
     SendChat(String),
+    /// What I have muted, shown to the others in my room. Kept across rooms and reconnects.
+    Voice(VoiceState),
 }
 
 /// Errors after which the session stops for good instead of reconnecting.
@@ -212,6 +214,7 @@ pub fn spawn_session(rt: &tokio::runtime::Handle, params: SessionParams) -> Sess
         chat_replay: ChatReplay::default(),
         seq: WireSeq::default(),
         room_choice,
+        voice: VoiceState::default(),
     };
     rt.spawn(task.run());
     SessionHandle { events, audio_out, audio_in, commands, stop }
@@ -242,6 +245,8 @@ struct Task {
     seq: WireSeq,
     /// Sent in every `Hello`, so a reconnect returns to the last room the server confirmed.
     room_choice: RoomChoice,
+    /// What I have muted; told to the others in every room I enter.
+    voice: VoiceState,
 }
 
 /// Maps capture sequence numbers to the ones sent (and used as AEAD nonces): strictly
@@ -314,6 +319,7 @@ impl Task {
                     SessionCommand::SendChat(_) => {
                         self.emit(SessionEvent::ChatNotSent(ChatSendError::NotConnected))
                     }
+                    SessionCommand::Voice(v) => self.voice = v,
                     SessionCommand::TrustChanged(_)
                     | SessionCommand::CreateRoom(_)
                     | SessionCommand::DeleteRoom(_) => {}
@@ -618,7 +624,7 @@ impl Task {
                     if let Some(old) = link.e2e.take() {
                         self.retire(old);
                     }
-                    let (e2e, out) = E2e::new(
+                    let (mut e2e, out) = E2e::new(
                         self.params.identity.clone(),
                         self.params.trust.clone(),
                         link.lobby.me(),
@@ -630,6 +636,8 @@ impl Task {
                         now,
                         now_ms(),
                     );
+                    // No channel is open yet: it goes out as each one opens.
+                    e2e.set_voice(self.voice);
                     link.e2e = Some(e2e);
                     out
                 }
@@ -659,6 +667,16 @@ impl Task {
                 return match link.e2e.as_mut() {
                     Some(e2e) => {
                         let out = e2e.trust_changed(id);
+                        link.output(out, &self.events)
+                    }
+                    None => Ok(()),
+                };
+            }
+            SessionCommand::Voice(v) => {
+                self.voice = v;
+                return match link.e2e.as_mut() {
+                    Some(e2e) => {
+                        let out = e2e.set_voice(v);
                         link.output(out, &self.events)
                     }
                     None => Ok(()),
@@ -874,6 +892,7 @@ mod tests {
             chat_replay: ChatReplay::default(),
             seq: WireSeq::default(),
             room_choice: RoomChoice::Room(7),
+            voice: VoiceState::default(),
         };
         (task, SessionHandle { events, audio_out, audio_in, commands, stop }, dir)
     }

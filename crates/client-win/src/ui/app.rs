@@ -47,11 +47,11 @@ pub struct Options {
 
 /// Runs the GUI to the end; returns the process exit code.
 pub fn run(opts: Options) -> i32 {
-    // Before any window, the first-run dialog included.
-    super::theme::refresh();
     let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
     let settings_path = data_dir.join("settings.toml");
     let (store, settings, broken) = SettingsStore::load(&settings_path);
+    // Before any window, the first-run dialog included.
+    super::theme::choose(settings.theme);
     let vault = Vault::for_data_dir(&data_dir);
     // The self-test runs beside a real copy; a second real start shows the first one instead.
     let claim = || if opts.smoke { Some(None) } else { instance::claim(&data_dir).map(Some) };
@@ -916,8 +916,10 @@ impl App {
         self.sync_controls();
     }
 
-    /// Hands the mute state and the microphone settings to the audio threads.
+    /// Hands the mute state and the microphone settings to the audio threads, and the mute
+    /// state to the session, which tells the room when it changed.
     fn sync_controls(&self) {
+        self.command(SessionCommand::Voice(self.state.voice()));
         if let Some(c) = &self.client {
             use std::sync::atomic::Ordering::Relaxed;
             c.controls.muted.store(self.state.muted(), Relaxed);

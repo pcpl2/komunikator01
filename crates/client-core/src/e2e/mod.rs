@@ -13,5 +13,5 @@ pub use identity::{Identity, IdentityPublic};
 pub use trust::{safety_code, KnownDevices, Trust};
 pub use audio::{AudioOpener, AudioSealer, SenderKey, TAG_LEN};
 pub use chat::{ChatError, ChatOpener, ChatReplay, ChatSealer};
-pub use pair::{Inner, PairChannel, PairError, PairMsg};
+pub use pair::{Inner, PairChannel, PairError, PairMsg, VoiceState};
 pub use group::{E2e, E2eEvent, Output};

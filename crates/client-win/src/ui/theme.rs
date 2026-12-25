@@ -1,4 +1,5 @@
-//! Dark mode following Windows' app theme (Settings → Personalisation → Colours).
+//! Dark mode: chosen in the settings, or following Windows' app theme (Settings →
+//! Personalisation → Colours).
 //!
 //! The title bar uses the documented DWM attribute, the controls Windows' own dark visual
 //! styles (`DarkMode_Explorer`, `DarkMode_CFD`) plus WM_CTLCOLOR* colours. Menus need
@@ -6,7 +7,7 @@
 //! skipped where it is missing: menus then stay light.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{w, BOOL, PCSTR, PCWSTR};
@@ -40,6 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_PAINT,
 };
 
+use client_core::settings::Theme;
+
 use super::wide::wide;
 
 /// 0x00BBGGRR.
@@ -61,22 +64,37 @@ const LEVEL: COLORREF = rgb(0x4C, 0xC2, 0x78);
 const CLR_DEFAULT: isize = 0xFF00_0000u32 as isize;
 
 static DARK: AtomicBool = AtomicBool::new(false);
+/// The `Theme` from the settings.
+static CHOICE: AtomicU8 = AtomicU8::new(Theme::Auto as u8);
 
 /// Whether the program is drawn dark now.
 pub fn dark() -> bool {
     DARK.load(Ordering::Relaxed)
 }
 
-/// Reads Windows' choice and lets menus follow it; true when it changed. Called at start
-/// and on WM_SETTINGCHANGE ("ImmersiveColorSet").
-pub fn refresh() -> bool {
+/// Takes the theme from the settings; windows already open need `apply` afterwards.
+pub fn choose(t: Theme) {
+    CHOICE.store(t as u8, Ordering::Relaxed);
+    refresh();
+}
+
+fn choice() -> Theme {
+    match CHOICE.load(Ordering::Relaxed) {
+        c if c == Theme::Light as u8 => Theme::Light,
+        c if c == Theme::Dark as u8 => Theme::Dark,
+        _ => Theme::Auto,
+    }
+}
+
+/// Works out the mode anew and lets menus follow it. Called on WM_SETTINGCHANGE
+/// ("ImmersiveColorSet"), which every top-level window gets: each must `apply` it itself.
+pub fn refresh() {
     static FIRST: AtomicBool = AtomicBool::new(true);
-    let now = is_dark(apps_use_light_theme(), high_contrast());
+    let now = is_dark(choice(), apps_use_light_theme(), high_contrast());
     let changed = DARK.swap(now, Ordering::Relaxed) != now;
     if changed || FIRST.swap(false, Ordering::Relaxed) {
         menus_follow(now);
     }
-    changed
 }
 
 fn apps_use_light_theme() -> Option<u32> {
@@ -471,10 +489,15 @@ fn unthemed_when(h: HWND, unthemed: bool) {
     };
 }
 
-/// Dark when Windows asks apps for the dark theme; never under high contrast, whose own
+/// Dark when chosen, or when Windows asks apps for it; never under high contrast, whose own
 /// colours the system controls already follow.
-fn is_dark(apps_use_light_theme: Option<u32>, high_contrast: bool) -> bool {
-    !high_contrast && apps_use_light_theme == Some(0)
+fn is_dark(choice: Theme, apps_use_light_theme: Option<u32>, high_contrast: bool) -> bool {
+    let wanted = match choice {
+        Theme::Auto => apps_use_light_theme == Some(0),
+        Theme::Light => false,
+        Theme::Dark => true,
+    };
+    wanted && !high_contrast
 }
 
 /// How a child control is darkened.
@@ -521,11 +544,17 @@ mod tests {
 
     #[test]
     fn dark_only_when_windows_asks_for_it_and_not_in_high_contrast() {
-        assert!(is_dark(Some(0), false));
-        assert!(!is_dark(Some(1), false));
+        assert!(is_dark(Theme::Auto, Some(0), false));
+        assert!(!is_dark(Theme::Auto, Some(1), false));
         // Older Windows without the setting: light.
-        assert!(!is_dark(None, false));
-        assert!(!is_dark(Some(0), true));
+        assert!(!is_dark(Theme::Auto, None, false));
+        assert!(!is_dark(Theme::Auto, Some(0), true));
+        // Chosen in the settings: Windows' own theme no longer matters, high contrast still does.
+        for windows in [None, Some(0), Some(1)] {
+            assert!(is_dark(Theme::Dark, windows, false));
+            assert!(!is_dark(Theme::Light, windows, false));
+            assert!(!is_dark(Theme::Dark, windows, true));
+        }
     }
 
     #[test]

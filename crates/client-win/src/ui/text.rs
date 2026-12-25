@@ -5,7 +5,7 @@ use client_core::app::{ChatView, MemberView, RoomView, Status, View};
 use client_core::e2e::Trust;
 use protocol::{MemberId, RoomId};
 
-use super::icons::TrayState;
+use super::icons::{MemberIcon, TrayState};
 
 /// The member menu's volume choices, in percent.
 pub const VOLUME_STEPS: [u16; 8] = [0, 25, 50, 75, 100, 125, 150, 200];
@@ -18,12 +18,28 @@ pub fn deafen_label(deafened: bool) -> &'static str {
     if deafened { "Dźwięk: WYCISZONY" } else { "Dźwięk: wł." }
 }
 
+/// The icon in front of a member's tree line.
+pub fn member_icon(m: &MemberView) -> MemberIcon {
+    // Muted wins over speaking: the last words still count for a moment.
+    if m.voice.deafened {
+        MemberIcon::Deafened
+    } else if m.voice.muted {
+        MemberIcon::Muted
+    } else if m.speaking {
+        MemberIcon::Speaking
+    } else {
+        MemberIcon::None
+    }
+}
+
 /// A member's tree line; trust marks are shown only for my room, the only one with keys.
 pub fn member_text(m: &MemberView, in_my_room: bool) -> String {
-    let mut s = String::from(if m.speaking { "🔊 " } else { "   " });
-    s.push_str(&m.name);
+    let mut s = m.name.clone();
     if m.me {
         s.push_str(" (Ty)");
+    }
+    if m.voice.deafened {
+        s.push_str(" — nie słyszy");
     }
     if m.percent != 100 {
         s.push_str(&format!(" — {}%", m.percent));
@@ -153,6 +169,7 @@ impl TreeItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client_core::e2e::VoiceState;
 
     fn member(name: &str) -> MemberView {
         MemberView {
@@ -162,6 +179,7 @@ mod tests {
             speaking: false,
             percent: 100,
             locally_muted: false,
+            voice: VoiceState::default(),
             trust: None,
             code: None,
         }
@@ -201,24 +219,41 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_member_has_the_muted_icon() {
+        let mut m = member("ola");
+        assert_eq!(member_icon(&m), MemberIcon::None);
+        m.speaking = true;
+        assert_eq!(member_icon(&m), MemberIcon::Speaking);
+        // The last words still sound for a moment after the mute.
+        m.voice.muted = true;
+        assert_eq!(member_icon(&m), MemberIcon::Muted);
+        assert_eq!(member_text(&m, true), "ola");
+        m.voice = VoiceState { muted: true, deafened: true };
+        assert_eq!(member_icon(&m), MemberIcon::Deafened);
+        m.trust = Some(Trust::Verified);
+        assert_eq!(member_text(&m, true), "ola — nie słyszy [zweryfikowany ✓]");
+        m.me = true;
+        m.trust = None;
+        assert_eq!(member_text(&m, true), "ola (Ty) — nie słyszy");
+    }
+
+    #[test]
     fn member_text_marks() {
         let mut m = member("ola");
-        assert_eq!(member_text(&m, true), "   ola");
-        m.speaking = true;
-        assert_eq!(member_text(&m, true), "🔊 ola");
+        assert_eq!(member_text(&m, true), "ola");
         m.percent = 150;
         m.locally_muted = true;
         m.trust = Some(Trust::KeyChanged);
-        assert_eq!(member_text(&m, true), "🔊 ola — 150% — wyciszony u Ciebie [ZMIENIONY KLUCZ]");
+        assert_eq!(member_text(&m, true), "ola — 150% — wyciszony u Ciebie [ZMIENIONY KLUCZ]");
         // Outside my room there are no keys, so no trust mark.
-        assert_eq!(member_text(&m, false), "🔊 ola — 150% — wyciszony u Ciebie");
+        assert_eq!(member_text(&m, false), "ola — 150% — wyciszony u Ciebie");
 
         let mut m = member("ola");
         for (t, mark) in [
-            (Trust::NewUser, "   ola [nowa osoba]"),
-            (Trust::NewDevice, "   ola [NOWE URZĄDZENIE]"),
-            (Trust::Verified, "   ola [zweryfikowany ✓]"),
-            (Trust::Known, "   ola"),
+            (Trust::NewUser, "ola [nowa osoba]"),
+            (Trust::NewDevice, "ola [NOWE URZĄDZENIE]"),
+            (Trust::Verified, "ola [zweryfikowany ✓]"),
+            (Trust::Known, "ola"),
         ] {
             m.trust = Some(t);
             assert_eq!(member_text(&m, true), mark);
@@ -226,7 +261,7 @@ mod tests {
 
         let mut me = member("ja");
         me.me = true;
-        assert_eq!(member_text(&me, true), "   ja (Ty)");
+        assert_eq!(member_text(&me, true), "ja (Ty)");
     }
 
     #[test]
