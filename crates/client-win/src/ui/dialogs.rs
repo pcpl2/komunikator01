@@ -277,6 +277,7 @@ pub struct SettingsInput {
     pub noise_suppression: bool,
     pub continuous: bool,
     pub echo_cancellation: bool,
+    pub auto_gain: bool,
     pub hotkey_mute: Option<String>,
     pub hotkey_deafen: Option<String>,
     pub sounds: Sounds,
@@ -295,6 +296,7 @@ impl SettingsInput {
             noise_suppression: s.noise_suppression,
             continuous: s.continuous,
             echo_cancellation: s.echo_cancellation,
+            auto_gain: s.auto_gain,
             hotkey_mute: s.hotkey_mute.clone(),
             hotkey_deafen: s.hotkey_deafen.clone(),
             sounds: s.sounds.clone(),
@@ -312,6 +314,7 @@ impl SettingsInput {
         s.noise_suppression = self.noise_suppression;
         s.continuous = self.continuous;
         s.echo_cancellation = self.echo_cancellation;
+        s.auto_gain = self.auto_gain;
         s.hotkey_mute = self.hotkey_mute;
         s.hotkey_deafen = self.hotkey_deafen;
         s.sounds = self.sounds;
@@ -1029,6 +1032,7 @@ const ID_CONTINUOUS: u16 = 516;
 const ID_ECHO: u16 = 517;
 const ID_THEME: u16 = 518;
 const ID_CLOSE_BUTTON: u16 = 519;
+const ID_AUTO_GAIN: u16 = 520;
 
 /// What the window's close button does, in the order shown.
 const CLOSE_BUTTONS: [(CloseButton, &str); 3] = [
@@ -1091,6 +1095,9 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
     let echo = d.checkbox(ID_ECHO, echo_text, current.echo_cancellation, m, y, w - 2 * m);
     y += 24;
     let denoise = d.checkbox(ID_DENOISE, denoise_text, current.noise_suppression, m, y, w - 2 * m);
+    y += 24;
+    let gain_text = "Wyrównywanie głośności (inni słyszą Cię tak głośno jak resztę)";
+    let auto_gain = d.checkbox(ID_AUTO_GAIN, gain_text, current.auto_gain, m, y, w - 2 * m);
     let continuous_text = "Tryb ciągły: mikrofon nadaje cały czas, bez wykrywania mowy";
     let continuous = d.checkbox(ID_CONTINUOUS, continuous_text, current.continuous, m, y + 24, w - 2 * m);
     // The sensitivity only matters while voice detection decides.
@@ -1183,6 +1190,7 @@ pub fn settings_dialog(owner: HWND, current: &SettingsInput, env: SettingsEnv) -
                     noise_suppression: checked(denoise),
                     continuous: checked(continuous),
                     echo_cancellation: checked(echo),
+                    auto_gain: checked(auto_gain),
                     hotkey_mute: mute,
                     hotkey_deafen: deafen,
                     sounds: Sounds { join_leave: checked(sound_join), chat: checked(sound_chat) },
@@ -1698,6 +1706,7 @@ mod tests {
                         SendMessageW(scripted::item(d, ID_DENOISE), BM_SETCHECK, Some(WPARAM(0)), None);
                         SendMessageW(scripted::item(d, ID_CONTINUOUS), BM_SETCHECK, Some(WPARAM(1)), None);
                         SendMessageW(scripted::item(d, ID_ECHO), BM_SETCHECK, Some(WPARAM(0)), None);
+                        SendMessageW(scripted::item(d, ID_AUTO_GAIN), BM_SETCHECK, Some(WPARAM(0)), None);
                         scripted::press(d, ID_OK);
                     }
                     1 => {
@@ -1727,6 +1736,8 @@ mod tests {
         want.continuous = true;
         assert!(current.echo_cancellation, "on by default");
         want.echo_cancellation = false;
+        assert!(current.auto_gain, "on by default");
+        want.auto_gain = false;
         assert_eq!(current.theme, Theme::Auto, "follows Windows by default");
         want.theme = Theme::Dark;
         assert_eq!(current.close_button, CloseButton::Ask);

@@ -16,6 +16,7 @@ use tokio::time::timeout;
 
 use super::{client_config, Backoff, SERVER_NAME};
 use crate::audio::frame::{EncodedFrame, IncomingFrame, MAX_PACKET};
+use crate::audio::quality::{LinkMeter, LinkQuality, LINK_SAMPLE_EVERY};
 use crate::chat::{self, ChatTextError};
 use crate::e2e::{ChatReplay, E2e, E2eEvent, Identity, KnownDevices, Output, VoiceState, TAG_LEN};
 use crate::lobby::{Lobby, RoomChange};
@@ -129,6 +130,8 @@ pub enum SessionEvent {
     Disconnected { retry_in: Duration },
     Fatal(FatalReason),
     E2e(E2eEvent),
+    /// Ping and upload loss, every couple of seconds while connected.
+    Link(LinkQuality),
 }
 
 /// A chat message of my room, decrypted and sanitized (or my own, as sent).
@@ -469,6 +472,9 @@ impl Task {
     ) -> Outcome {
         let mut tick = tokio::time::interval(E2E_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut link_tick = tokio::time::interval(LINK_SAMPLE_EVERY);
+        link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (mut meter, mut shown) = (LinkMeter::default(), None);
         let mut up = Vec::with_capacity(MAX_DATAGRAM);
         let mut sealed = Vec::with_capacity(MAX_AUDIO_PAYLOAD);
         let mut plain = Vec::with_capacity(MAX_AUDIO_PAYLOAD);
@@ -500,6 +506,15 @@ impl Task {
                     }
                     None => continue,
                 },
+                _ = link_tick.tick() => {
+                    let s = link.conn.stats();
+                    let q = Some(meter.sample(s.path.rtt, s.frame_tx.datagram, s.path.lost_packets));
+                    if q != shown {
+                        shown = q;
+                        q.into_iter().for_each(|q| self.emit(SessionEvent::Link(q)));
+                    }
+                    continue;
+                }
                 Some(c) = self.cmd_rx.recv() => self.command(link, c),
                 _ = self.stop.changed() => return Outcome::Stop,
                 d = link.conn.read_datagram() => match d {

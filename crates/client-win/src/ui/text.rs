@@ -2,6 +2,7 @@
 //! tested.
 
 use client_core::app::{ChatView, MemberView, RoomView, Status, View};
+use client_core::audio::quality::LinkQuality;
 use client_core::e2e::Trust;
 use protocol::{MemberId, RoomId};
 
@@ -40,6 +41,9 @@ pub fn member_text(m: &MemberView, in_my_room: bool) -> String {
     }
     if m.voice.deafened {
         s.push_str(" — nie słyszy");
+    }
+    if in_my_room && m.stutter > 0 {
+        s.push_str(&format!(" — przerywa ({}%)", m.stutter));
     }
     if m.percent != 100 {
         s.push_str(&format!(" — {}%", m.percent));
@@ -104,10 +108,20 @@ pub fn same_tree_shape(a: &[RoomView], b: &[RoomView]) -> bool {
         })
 }
 
-pub fn status_text(s: &Status) -> String {
+/// The connection part of the status bar, with my ping and the loss of my own voice.
+pub fn status_text(s: &Status, link: Option<LinkQuality>) -> String {
     match s {
         Status::Connecting => "łączenie…".into(),
-        Status::Connected => "połączono".into(),
+        Status::Connected => {
+            let mut text = String::from("połączono");
+            if let Some(q) = link {
+                text.push_str(&format!(" · ping {} ms", q.ping_ms));
+                if let Some(loss) = q.upload_loss.filter(|&l| l > 0) {
+                    text.push_str(&format!(" · gubisz {loss}% głosu"));
+                }
+            }
+            text
+        }
         Status::Disconnected { retry_in_s } => format!("rozłączono, ponowna próba za {retry_in_s} s"),
         Status::Fatal(msg) => format!("błąd: {msg}"),
     }
@@ -179,6 +193,7 @@ mod tests {
             speaking: false,
             percent: 100,
             locally_muted: false,
+            stutter: 0,
             voice: VoiceState::default(),
             trust: None,
             code: None,
@@ -207,6 +222,7 @@ mod tests {
             deafened: false,
             notice: None,
             audio_trouble: None,
+            link: None,
         }
     }
 
@@ -265,6 +281,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stuttering_member_is_marked_in_my_room() {
+        let mut m = member("ola");
+        m.stutter = 12;
+        assert_eq!(member_text(&m, true), "ola — przerywa (12%)");
+        assert_eq!(member_text(&m, false), "ola");
+    }
+
+    #[test]
+    fn status_shows_ping_and_upload_loss() {
+        let q = |ping_ms, upload_loss| Some(LinkQuality { ping_ms, upload_loss });
+        let c = Status::Connected;
+        assert_eq!(status_text(&c, q(35, None)), "połączono · ping 35 ms");
+        assert_eq!(status_text(&c, q(35, Some(0))), "połączono · ping 35 ms");
+        assert_eq!(status_text(&c, q(180, Some(4))), "połączono · ping 180 ms · gubisz 4% głosu");
+        assert_eq!(status_text(&Status::Connecting, q(35, Some(4))), "łączenie…");
+    }
+
+    #[test]
     fn room_text_counts_members() {
         let r = RoomView { id: 1, name: "Ogólny".into(), members: vec![member("a"), member("b"), member("c")] };
         assert_eq!(room_text(&r), "Ogólny (3)");
@@ -312,10 +346,10 @@ mod tests {
 
     #[test]
     fn status_and_tray() {
-        assert_eq!(status_text(&Status::Connecting), "łączenie…");
-        assert_eq!(status_text(&Status::Connected), "połączono");
-        assert_eq!(status_text(&Status::Disconnected { retry_in_s: 3 }), "rozłączono, ponowna próba za 3 s");
-        assert_eq!(status_text(&Status::Fatal("zły login lub hasło".into())), "błąd: zły login lub hasło");
+        assert_eq!(status_text(&Status::Connecting, None), "łączenie…");
+        assert_eq!(status_text(&Status::Connected, None), "połączono");
+        assert_eq!(status_text(&Status::Disconnected { retry_in_s: 3 }, None), "rozłączono, ponowna próba za 3 s");
+        assert_eq!(status_text(&Status::Fatal("zły login lub hasło".into()), None), "błąd: zły login lub hasło");
 
         let mut v = view(Status::Connected);
         assert_eq!((tray_state(&v), tray_tip(&v)), (TrayState::Connected, "Komunikator — połączono"));

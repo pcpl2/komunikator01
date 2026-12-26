@@ -4,13 +4,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use client_core::audio::activity::Activity;
+use client_core::audio::activity::{Activity, LOSS_SHOWN_FRAMES};
+use client_core::audio::agc::AutoGain;
 use client_core::audio::codec::{Decoder, Encoder};
 use client_core::audio::denoise::Denoiser;
 use client_core::audio::echo::EchoCanceller;
 use client_core::audio::frame::{EncodedFrame, IncomingFrame, Pcm, FRAME_SAMPLES, MAX_PACKET};
 use client_core::audio::jitter::{JitterBuffer, Pop};
 use client_core::audio::mixer::{accumulate, clip};
+use client_core::audio::quality::LossMeter;
 use client_core::audio::vad::Vad;
 use client_core::audio::volume::GainTable;
 use protocol::MemberId;
@@ -31,6 +33,8 @@ pub struct Controls {
     pub continuous: AtomicBool,
     /// Remove from the mic what the speakers played (people on speakers).
     pub echo_cancellation: AtomicBool,
+    /// Bring my voice to the same loudness as everyone else's.
+    pub auto_gain: AtomicBool,
     /// What the render loop played, for the capture loop's echo canceller.
     pub echo_reference: EchoReference,
 }
@@ -89,6 +93,7 @@ pub fn capture_loop(
     let mut packet = [0u8; MAX_PACKET];
     let mut denoiser = Denoiser::new();
     let mut echo = EchoCanceller::new();
+    let mut gain = AutoGain::new();
     let mut seq: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         if let Err(e) = src.read_frame(&mut pcm) {
@@ -111,6 +116,10 @@ pub fn capture_loop(
             denoiser.process(&mut pcm);
         }
         let speaking = vad.process(&pcm);
+        // After the VAD, so the gain changes neither its sensitivity nor the level meter.
+        if controls.auto_gain.load(Ordering::Relaxed) {
+            gain.process(&mut pcm);
+        }
         // Deafen silences the mic too; the flags stay separate so undeafening restores
         // whatever mute state the user had.
         let sending = (speaking || controls.continuous.load(Ordering::Relaxed))
@@ -138,6 +147,7 @@ struct Voice {
     jitter: JitterBuffer,
     decoder: Decoder,
     idle_frames: u32,
+    loss: LossMeter,
     pcm: Pcm,
 }
 
@@ -160,6 +170,7 @@ pub fn render_loop(
                     jitter: JitterBuffer::new(),
                     decoder,
                     idle_frames: 0,
+                    loss: LossMeter::new(),
                     pcm: [0.0; FRAME_SAMPLES],
                 })
             })
@@ -187,7 +198,13 @@ pub fn render_loop(
                 if let Some(id) = v.id {
                     accumulate(&mut out, &v.pcm, gains.get(id));
                     activity.heard(id);
+                    let (played, lost) = v.jitter.take_counts();
+                    v.loss.add(played, lost);
+                    activity.set_loss(id, v.loss.percent());
                 }
+            } else if v.idle_frames == LOSS_SHOWN_FRAMES {
+                // No longer shown; what is said next is judged on its own.
+                v.loss = LossMeter::new();
             }
         }
         activity.tick();
@@ -221,10 +238,15 @@ fn voice_for(voices: &mut [Box<Voice>], id: MemberId) -> &mut Voice {
             tracing::warn!("opus decoder reset failed: {e}");
         }
         v.jitter = JitterBuffer::new();
+        v.loss = LossMeter::new();
     }
     v.id = Some(id);
     v
 }
+
+#[cfg(test)]
+#[path = "../../client-core/src/audio/test_speech.rs"]
+mod test_speech;
 
 #[cfg(test)]
 mod tests {
@@ -502,6 +524,97 @@ mod tests {
         let (off, on) = (hiss_level(false), hiss_level(true));
         assert!(off > -45.0, "hiss without suppression: {off:.1} dBFS");
         assert!(on < off - 20.0, "hiss with suppression: {on:.1} dBFS, without: {off:.1}");
+    }
+
+    /// What the others hear of a quiet voice's last second, relative to what I said, in dB.
+    fn heard_gain(auto_gain: bool) -> f32 {
+        let mut quiet = test_speech::speech(-40.0, 8);
+        // Ends within a word; the level meter keeps the last frame.
+        quiet.truncate(380);
+        let controls = Arc::new(Controls::default());
+        controls.auto_gain.store(auto_gain, Ordering::Relaxed);
+        controls.continuous.store(true, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let activity = Arc::new(Activity::new());
+        capture_loop(
+            Script(quiet.clone().into_iter()),
+            Vad::new(0.5),
+            Encoder::new().unwrap(),
+            tx,
+            controls,
+            activity.clone(),
+            Arc::new(AtomicU32::new(0.5f32.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let level = |f: &[Pcm]| {
+            let n = (f.len() * FRAME_SAMPLES) as f32;
+            10.0 * (f.iter().flatten().map(|x| x * x).sum::<f32>() / n).log10()
+        };
+        let mut dec = Decoder::new().unwrap();
+        let heard: Vec<Pcm> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|f| {
+                let mut out = [0.0; FRAME_SAMPLES];
+                dec.decode(Some(f.payload()), false, &mut out).unwrap();
+                out
+            })
+            .collect();
+        let last = quiet.len() - 50;
+        assert!((level(&quiet[quiet.len() - 1..]) - activity.mic_level_dbfs()).abs() < 0.1, "meter shows the raw level");
+        level(&heard[last..]) - level(&quiet[last..])
+    }
+
+    #[test]
+    fn auto_gain_raises_a_quiet_voice_only_when_on() {
+        let (off, on) = (heard_gain(false), heard_gain(true));
+        assert!(off.abs() < 3.0, "without it: {off:+.1} dB");
+        assert!(on > 8.0, "with it: {on:+.1} dB");
+    }
+
+    #[test]
+    fn render_reports_lost_frames_per_sender() {
+        let (tx, rx) = mpsc::channel(512);
+        let mut buf = [0u8; 256];
+        for (sender, lossy) in [(1, true), (2, false)] {
+            let mut enc = Encoder::new().unwrap();
+            for n in 0..200 {
+                let len = enc.encode(&sine(n), &mut buf).unwrap();
+                if !(lossy && n % 5 == 3) {
+                    tx.try_send(IncomingFrame::new(sender, n as u32, &buf[..len]).unwrap()).unwrap();
+                }
+            }
+        }
+        // One frame of each sender per 20 ms, as they come off the network.
+        let (paced_tx, paced_rx) = mpsc::channel(512);
+        let mut all: Vec<IncomingFrame> = Vec::new();
+        let mut rx = rx;
+        while let Ok(f) = rx.try_recv() {
+            all.push(f);
+        }
+        struct Paced(Vec<IncomingFrame>, mpsc::Sender<IncomingFrame>, u32);
+        impl FrameSink for Paced {
+            fn write_frame(&mut self, _: &Pcm) -> Result<(), AudioError> {
+                if self.2 == 200 {
+                    return Err(AudioError::Other("end".into()));
+                }
+                for f in self.0.iter().filter(|f| f.seq == self.2) {
+                    self.1.try_send(*f).unwrap();
+                }
+                self.2 += 1;
+                Ok(())
+            }
+        }
+        let activity = Arc::new(Activity::new());
+        render_loop(
+            Paced(all, paced_tx, 0),
+            paced_rx,
+            Arc::new(Controls::default()),
+            Arc::new(GainTable::new()),
+            activity.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut v = Vec::new();
+        activity.stuttering(&mut v);
+        assert!(matches!(v[..], [(1, 18..=22)]), "every fifth frame of sender 1 is lost: {v:?}");
     }
 
     /// A microphone that hears only the speakers: each read plays `far` (as the render

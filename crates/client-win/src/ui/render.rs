@@ -92,7 +92,7 @@ impl Render {
         }
         self.draw_tree(c.tree, &v.rooms, v.my_room);
         self.draw_chat(c.chat, &v.chat);
-        let status = status_text(&v.status);
+        let status = status_text(&v.status, v.link);
         if status != self.status {
             set_part(c.status, 0, &status);
             self.status = status;

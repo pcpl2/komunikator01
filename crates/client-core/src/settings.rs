@@ -66,6 +66,8 @@ pub struct Settings {
     pub continuous: bool,
     /// AEC3 on the microphone: removes what the speakers played.
     pub echo_cancellation: bool,
+    /// AGC2 on the microphone: everyone is heard about equally loud.
+    pub auto_gain: bool,
     /// e.g. "Ctrl+Shift+M"
     pub hotkey_mute: Option<String>,
     pub hotkey_deafen: Option<String>,
@@ -91,6 +93,7 @@ impl Default for Settings {
             noise_suppression: true,
             continuous: false,
             echo_cancellation: true,
+            auto_gain: true,
             hotkey_mute: None,
             hotkey_deafen: None,
             sounds: Sounds::default(),
@@ -206,6 +209,7 @@ mod tests {
         assert!(s.noise_suppression);
         assert!(!s.continuous);
         assert!(s.echo_cancellation);
+        assert!(s.auto_gain);
         assert!(broken.is_none());
     }
 
@@ -225,6 +229,7 @@ mod tests {
             noise_suppression: false,
             continuous: true,
             echo_cancellation: false,
+            auto_gain: false,
             hotkey_mute: Some("Ctrl+Shift+M".into()),
             hotkey_deafen: Some("Ctrl+Shift+D".into()),
             sounds: Sounds { join_leave: true, chat: false },

@@ -165,6 +165,7 @@ fn main() -> anyhow::Result<()> {
     controls.noise_suppression.store(saved.noise_suppression, std::sync::atomic::Ordering::Relaxed);
     controls.continuous.store(saved.continuous, std::sync::atomic::Ordering::Relaxed);
     controls.echo_cancellation.store(saved.echo_cancellation, std::sync::atomic::Ordering::Relaxed);
+    controls.auto_gain.store(saved.auto_gain, std::sync::atomic::Ordering::Relaxed);
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
@@ -468,7 +469,7 @@ fn print_event(e: &SessionEvent, now: (u16, u16)) {
             }
         }
         // Printed from `lobby_line`, which knows the name.
-        SessionEvent::E2e(E2eEvent::Voice { .. }) => {}
+        SessionEvent::E2e(E2eEvent::Voice { .. }) | SessionEvent::Link(_) => {}
         SessionEvent::E2e(E2eEvent::Rejected { id, reason }) => {
             println!("e2e: odrzucono ogłoszenie klucza od uczestnika {id}: {}", describe_reject(reason))
         }

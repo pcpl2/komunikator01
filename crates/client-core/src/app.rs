@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use protocol::{MemberId, RoomChoice, RoomErrorReason, RoomId, PROTOCOL_VERSION};
 
 use crate::audio::activity::DeviceState;
+use crate::audio::quality::LinkQuality;
 use crate::chat::{find_links, sanitize_name};
 use crate::e2e::{E2eEvent, IdentityPublic, Trust, VoiceState};
 use crate::lobby::{Lobby, RoomChange};
@@ -75,6 +76,8 @@ pub struct MemberView {
     pub speaking: bool,
     pub percent: u16,
     pub locally_muted: bool,
+    /// Percent of their voice lost on the way to me; 0 while too little to notice.
+    pub stutter: u8,
     /// What they switched off themselves; known only in my room (and for me).
     pub voice: VoiceState,
     pub trust: Option<Trust>,
@@ -113,6 +116,8 @@ pub struct View {
     pub notice: Option<String>,
     /// What is wrong with the audio devices, for as long as it is.
     pub audio_trouble: Option<String>,
+    /// My connection to the server; `None` until measured and while not connected.
+    pub link: Option<LinkQuality>,
 }
 
 /// What a restart in the middle of a run (a self-update) must carry over.
@@ -147,6 +152,8 @@ pub struct AppState {
     e2e: BTreeMap<MemberId, E2eInfo>,
     speaking: BTreeSet<MemberId>,
     me_speaking: bool,
+    /// Members whose voice arrives with noticeable loss, in percent.
+    stutter: BTreeMap<MemberId, u8>,
     window_shown: bool,
     /// The room I asked to create; I enter it when the server announces it.
     pending_room: Option<String>,
@@ -170,6 +177,7 @@ impl AppState {
             e2e: BTreeMap::new(),
             speaking: BTreeSet::new(),
             me_speaking: false,
+            stutter: BTreeMap::new(),
             window_shown: true,
             pending_room: None,
             view: View {
@@ -182,6 +190,7 @@ impl AppState {
                 deafened: false,
                 notice: None,
                 audio_trouble: None,
+                link: None,
             },
             version: 0,
             dirty: false,
@@ -200,6 +209,7 @@ impl AppState {
                 self.lobby = Some(Lobby::new(you, room, rooms, members).0);
                 self.e2e.clear();
                 self.speaking.clear();
+                self.stutter.clear();
                 self.set_status(Status::Connected);
                 // Every member id is new after a (re)connect.
                 out.push(Effect::ClearGains);
@@ -211,6 +221,7 @@ impl AppState {
                 self.pending_room = None;
                 self.e2e.clear();
                 self.speaking.clear();
+                self.stutter.clear();
                 let secs = retry_in.as_secs() + u64::from(retry_in.subsec_nanos() > 0);
                 self.set_status(Status::Disconnected { retry_in_s: u32::try_from(secs).unwrap_or(u32::MAX) });
             }
@@ -277,6 +288,12 @@ impl AppState {
             }
             SessionEvent::E2e(E2eEvent::Rejected { id, .. }) => {
                 self.e2e.remove(&id);
+            }
+            SessionEvent::Link(q) => {
+                if self.view.status == Status::Connected && self.view.link != Some(q) {
+                    self.view.link = Some(q);
+                    self.dirty = true;
+                }
             }
         }
         self.finish();
@@ -348,12 +365,21 @@ impl AppState {
         self.version != before
     }
 
+    /// Whose voice arrives with noticeable loss, and how much; true when the view changed.
+    pub fn on_stutter(&mut self, stuttering: &[(MemberId, u8)]) -> bool {
+        self.stutter = stuttering.iter().copied().collect();
+        let before = self.version;
+        self.finish();
+        self.version != before
+    }
+
     /// Forgets everything about the current session before another one (a changed account)
     /// starts; the chat history and mute state stay.
     pub fn reset_session(&mut self) {
         self.lobby = None;
         self.e2e.clear();
         self.speaking.clear();
+        self.stutter.clear();
         self.pending_room = None;
         self.room = RoomChoice::Default;
         self.set_status(Status::Connecting);
@@ -534,6 +560,8 @@ impl AppState {
     fn set_status(&mut self, s: Status) {
         if self.view.status != s {
             self.view.status = s;
+            // Measured anew on every connection.
+            self.view.link = None;
             self.dirty = true;
         }
     }
@@ -593,6 +621,7 @@ impl AppState {
                             me,
                             speaking: if me { self.me_speaking } else { self.speaking.contains(&m.id) },
                             percent: if me { 100 } else { book.percent(&name) },
+                            stutter: if me { 0 } else { self.stutter.get(&m.id).copied().unwrap_or(0) },
                             locally_muted: !me && book.is_muted(&name),
                             voice: if me { self.voice() } else { e2e.map(|e| e.voice).unwrap_or_default() },
                             trust: e2e.map(|e| e.trust),
@@ -713,6 +742,44 @@ mod tests {
 
     fn names(s: &AppState, id: RoomId) -> Vec<String> {
         room(s, id).members.iter().map(|m| m.name.clone()).collect()
+    }
+
+    fn link(ping_ms: u32) -> SessionEvent {
+        SessionEvent::Link(LinkQuality { ping_ms, upload_loss: None })
+    }
+
+    #[test]
+    fn link_quality_is_shown_only_while_connected() {
+        let mut s = online();
+        assert_eq!(s.view().link, None);
+        let before = s.view_version();
+        s.on_event(link(35));
+        assert_eq!(s.view().link, Some(LinkQuality { ping_ms: 35, upload_loss: None }));
+        assert_ne!(s.view_version(), before, "redrawn");
+        let before = s.view_version();
+        s.on_event(link(35));
+        assert_eq!(s.view_version(), before, "nothing new to draw");
+        s.on_event(SessionEvent::Disconnected { retry_in: Duration::from_secs(1) });
+        assert_eq!(s.view().link, None);
+        s.on_event(connected());
+        assert_eq!(s.view().link, None, "a new connection is measured anew");
+        s.on_event(link(35));
+        s.reset_session();
+        assert_eq!(s.view().link, None);
+    }
+
+    #[test]
+    fn stutter_is_shown_at_the_person_it_concerns() {
+        let mut s = online();
+        assert!(s.on_stutter(&[(2, 12)]));
+        assert_eq!((member(&s, 1).stutter, member(&s, 2).stutter), (0, 12));
+        assert!(!s.on_stutter(&[(2, 12)]), "nothing new to draw");
+        assert!(s.on_stutter(&[]));
+        assert_eq!(member(&s, 2).stutter, 0);
+        // Ids mean other people after a reconnect.
+        s.on_stutter(&[(2, 12)]);
+        s.on_event(connected());
+        assert_eq!(member(&s, 2).stutter, 0);
     }
 
     fn member(s: &AppState, id: MemberId) -> MemberView {

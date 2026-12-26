@@ -8,6 +8,10 @@ use protocol::MemberId;
 const SLOTS: usize = 32;
 /// A voice counts as speaking for this many frames (300 ms) after it was last heard.
 const SPEAKING_FRAMES: u32 = 15;
+/// Percent of lost frames that Opus can no longer hide well.
+const NOTICEABLE_LOSS: u8 = 5;
+/// The loss stays shown for this many frames (10 s) after the voice was last heard.
+pub const LOSS_SHOWN_FRAMES: u32 = 500;
 
 /// How the stream to a microphone or speakers is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,8 @@ impl DeviceState {
 pub struct Activity {
     ids: [AtomicU16; SLOTS],
     last_frame: [AtomicU32; SLOTS],
+    /// Lost frames of this voice, in percent.
+    loss: [AtomicU8; SLOTS],
     frame: AtomicU32,
     me_speaking: AtomicBool,
     mic_level_bits: AtomicU32,
@@ -54,6 +60,7 @@ impl Activity {
         Activity {
             ids: std::array::from_fn(|_| AtomicU16::new(0)),
             last_frame: std::array::from_fn(|_| AtomicU32::new(0)),
+            loss: std::array::from_fn(|_| AtomicU8::new(0)),
             frame: AtomicU32::new(0),
             me_speaking: AtomicBool::new(false),
             mic_level_bits: AtomicU32::new((-100.0f32).to_bits()),
@@ -83,9 +90,31 @@ impl Activity {
             }
         }
         let i = free.unwrap_or(stalest.0);
-        // Frame first, so a reader that sees the id also sees a matching time.
+        // Frame and loss first, so a reader that sees the id also sees what belongs to it.
+        self.loss[i].store(0, Ordering::Relaxed);
         self.last_frame[i].store(now, Ordering::Relaxed);
         self.ids[i].store(id, Ordering::Release);
+    }
+
+    /// Render thread: how much of `id`'s voice is being lost, in percent; after `heard`.
+    pub fn set_loss(&self, id: MemberId, percent: u8) {
+        if let Some(i) = self.ids.iter().position(|s| s.load(Ordering::Relaxed) == id) {
+            self.loss[i].store(percent, Ordering::Relaxed);
+        }
+    }
+
+    /// Fills `out` with the voices heard within the last 10 s that lose enough to notice.
+    pub fn stuttering(&self, out: &mut Vec<(MemberId, u8)>) {
+        out.clear();
+        let now = self.frame.load(Ordering::Relaxed);
+        for i in 0..SLOTS {
+            let id = self.ids[i].load(Ordering::Acquire);
+            let loss = self.loss[i].load(Ordering::Relaxed);
+            let age = now.wrapping_sub(self.last_frame[i].load(Ordering::Relaxed));
+            if id != 0 && loss >= NOTICEABLE_LOSS && age < LOSS_SHOWN_FRAMES {
+                out.push((id, loss));
+            }
+        }
     }
 
     /// Render thread: one 20 ms frame has passed.
@@ -178,6 +207,45 @@ mod tests {
         assert!(heard.contains(&100));
         assert!(!heard.contains(&1));
         assert_eq!(heard.len(), SLOTS);
+    }
+
+    #[test]
+    fn stuttering_lists_recent_voices_with_noticeable_loss() {
+        let a = Activity::new();
+        let stuttering = || {
+            let mut v = Vec::new();
+            a.stuttering(&mut v);
+            v.sort();
+            v
+        };
+        for (id, loss) in [(1, 12), (2, 4), (3, 5)] {
+            a.heard(id);
+            a.set_loss(id, loss);
+        }
+        assert_eq!(stuttering(), [(1, 12), (3, 5)]);
+        a.set_loss(1, 0);
+        assert_eq!(stuttering(), [(3, 5)]);
+        // Shown on through a pause, but not for ever.
+        for _ in 0..499 {
+            a.tick();
+        }
+        assert_eq!(stuttering(), [(3, 5)]);
+        a.tick();
+        assert!(stuttering().is_empty());
+    }
+
+    #[test]
+    fn a_reused_slot_does_not_inherit_the_loss() {
+        let a = Activity::new();
+        a.heard(1);
+        a.set_loss(1, 50);
+        a.tick();
+        for id in 2..=SLOTS as MemberId + 1 {
+            a.heard(id);
+        }
+        let mut v = Vec::new();
+        a.stuttering(&mut v);
+        assert!(v.is_empty(), "{v:?}");
     }
 
     #[test]

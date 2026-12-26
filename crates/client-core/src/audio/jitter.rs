@@ -56,6 +56,8 @@ pub struct JitterBuffer {
     /// Frames played in the current backlog window, and the smallest depth seen in it.
     window_frames: u32,
     window_min: usize,
+    /// Frames played and lost since the last `take_counts`.
+    counts: (u32, u32),
 }
 
 impl Default for JitterBuffer {
@@ -75,7 +77,14 @@ impl JitterBuffer {
             clean_frames: 0,
             window_frames: 0,
             window_min: usize::MAX,
+            counts: (0, 0),
         }
+    }
+
+    /// Frames played, and frames that came too late or never, since the last call. Only gaps
+    /// bridged within a talk spurt count: a longer one looks the same as a pause in speech.
+    pub fn take_counts(&mut self) -> (u32, u32) {
+        std::mem::take(&mut self.counts)
     }
 
     pub fn target_depth(&self) -> u8 {
@@ -130,6 +139,9 @@ impl JitterBuffer {
         let depth = self.buffered();
         let seq = self.next_seq;
         let result = if let Some(slot) = self.take(seq) {
+            // Speech goes on after the gap, so the frames bridged were lost, not a pause.
+            self.counts.0 += 1;
+            self.counts.1 += u32::from(self.missing_run);
             self.missing_run = 0;
             self.clean_frames += 1;
             dec.decode(Some(&slot.data[..slot.len as usize]), false, out)
@@ -251,6 +263,38 @@ mod tests {
     fn pop(j: &mut JitterBuffer, d: &mut Fake) -> Pop {
         let mut out = [0f32; FRAME_SAMPLES];
         j.pop(d, &mut out)
+    }
+
+    #[test]
+    fn counts_bridged_gaps_as_loss_but_not_pauses() {
+        let (mut j, mut d) = (JitterBuffer::new(), Fake::default());
+        // 3 and 4 never come; the talk spurt ends after 7.
+        for s in [0, 1, 2, 5, 6, 7] {
+            push(&mut j, s);
+        }
+        while pop(&mut j, &mut d) == Pop::Audio {}
+        assert_eq!(j.take_counts(), (6, 2));
+        assert_eq!(j.take_counts(), (0, 0));
+        // The next spurt starts later: the pause in between is not loss.
+        for s in 40..44 {
+            push(&mut j, s);
+        }
+        while pop(&mut j, &mut d) == Pop::Audio {}
+        assert_eq!(j.take_counts(), (4, 0));
+    }
+
+    #[test]
+    fn a_frame_too_late_to_play_is_lost() {
+        let (mut j, mut d) = (JitterBuffer::new(), Fake::default());
+        for s in [0, 1, 3, 4] {
+            push(&mut j, s);
+        }
+        for _ in 0..3 {
+            pop(&mut j, &mut d);
+        }
+        push(&mut j, 2);
+        while pop(&mut j, &mut d) == Pop::Audio {}
+        assert_eq!(j.take_counts(), (4, 1));
     }
 
     #[test]

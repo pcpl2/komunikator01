@@ -19,6 +19,83 @@ async fn two_clients_exchange_audio() {
 }
 
 #[tokio::test]
+async fn reports_ping_and_upload_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = server::start(config(&dir, 0)).await.unwrap();
+    let (mut a, _dev_a) = session(&srv, "ala", "x", srv.fingerprint());
+    connected(&mut a).await;
+    let first = wait_for(&mut a, Duration::from_secs(1), |e| matches!(e, SessionEvent::Link(_))).await;
+    let Some(SessionEvent::Link(q)) = first else { panic!("no ping right after connecting") };
+    assert!(q.ping_ms < 1000, "{q:?}");
+    assert_eq!(q.upload_loss, None, "nothing said yet");
+    for seq in 0..120 {
+        a.audio_out.send(EncodedFrame::new(seq, b"hej").unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let spoke = wait_for(&mut a, Duration::from_secs(6), |e| {
+        matches!(e, SessionEvent::Link(q) if q.upload_loss.is_some())
+    })
+    .await;
+    assert!(matches!(spoke, Some(SessionEvent::Link(q)) if q.upload_loss == Some(0)), "{spoke:?}");
+}
+
+/// A network between one client and the server that loses every tenth packet of voice size
+/// on the way up, and nothing on the way down.
+async fn lossy_uplink(server: std::net::SocketAddr) -> std::net::SocketAddr {
+    let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = near.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+        let (mut client, mut voice) = (None, 0u32);
+        loop {
+            tokio::select! {
+                Ok((n, from)) = near.recv_from(&mut up) => {
+                    client = Some(from);
+                    // Handshake packets are padded to 1200 bytes; bare ACKs are far smaller.
+                    voice += u32::from((100..400).contains(&n));
+                    if !(100..400).contains(&n) || voice % 10 != 0 {
+                        let _ = far.send_to(&up[..n], server).await;
+                    }
+                }
+                Ok((n, _)) = far.recv_from(&mut down) => if let Some(c) = client {
+                    let _ = near.send_to(&down[..n], c).await;
+                },
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn upload_loss_matches_what_the_network_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = server::start(config(&dir, 0)).await.unwrap();
+    let proxy = lossy_uplink(srv.local_addr()).await;
+    let dev = Device::new();
+    let p = params(proxy.to_string(), srv.fingerprint(), "ala", "x", &dev);
+    let mut a = spawn_session(&tokio::runtime::Handle::current(), p);
+    connected(&mut a).await;
+    let out = a.audio_out.clone();
+    let talking = tokio::spawn(async move {
+        for seq in 0.. {
+            // As large as a real 20 ms Opus frame.
+            if out.send(EncodedFrame::new(seq, &[7; 80]).unwrap()).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let q = wait_for(&mut a, Duration::from_secs(8), |e| {
+        matches!(e, SessionEvent::Link(q) if q.upload_loss.is_some())
+    })
+    .await;
+    talking.abort();
+    let Some(SessionEvent::Link(q)) = q else { panic!("no loss measured") };
+    assert!((8..=12).contains(&q.upload_loss.unwrap()), "{q:?}");
+}
+
+#[tokio::test]
 async fn reconnects_after_server_restart() {
     let dir = tempfile::tempdir().unwrap();
     let srv = server::start(config(&dir, 0)).await.unwrap();

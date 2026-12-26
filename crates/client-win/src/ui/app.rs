@@ -138,6 +138,7 @@ pub fn run(opts: Options) -> i32 {
         data_dir,
         sounds: Sounds::new(),
         speaking: Vec::new(),
+        stuttering: Vec::new(),
         local_notice: startup_notice,
         playback_lost_shown: false,
         register,
@@ -531,6 +532,7 @@ pub struct App {
     /// Purges playback on drop, so it lives as long as the window.
     sounds: Sounds,
     speaking: Vec<MemberId>,
+    stuttering: Vec<(MemberId, u8)>,
     /// A status-bar message the model does not know about (hotkey or file errors).
     local_notice: Option<String>,
     /// The "playback broke" notice was shown for the current client.
@@ -833,13 +835,15 @@ impl App {
         let Some(c) = &mut self.client else { return false };
         let lost = c.engine.playback_lost() && !self.playback_lost_shown;
         c.activity.speaking(&mut self.speaking);
+        c.activity.stuttering(&mut self.stuttering);
         let me = c.activity.me_speaking();
         let devices = self.state.on_devices(c.activity.mic(), c.activity.speakers());
         if lost {
             self.playback_lost_shown = true;
             self.local_notice = Some(PLAYBACK_LOST.to_owned());
         }
-        self.state.on_activity(&self.speaking, me) || devices || lost
+        let stutter = self.state.on_stutter(&self.stuttering);
+        self.state.on_activity(&self.speaking, me) || devices || stutter || lost
     }
 
     /// Keeps the token for the next start in place of the password (and of the invite).
@@ -927,6 +931,7 @@ impl App {
             c.controls.noise_suppression.store(self.state.settings().noise_suppression, Relaxed);
             c.controls.continuous.store(self.state.settings().continuous, Relaxed);
             c.controls.echo_cancellation.store(self.state.settings().echo_cancellation, Relaxed);
+            c.controls.auto_gain.store(self.state.settings().auto_gain, Relaxed);
         }
     }
 
